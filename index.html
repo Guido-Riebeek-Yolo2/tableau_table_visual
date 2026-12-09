@@ -2002,7 +2002,7 @@ function importSettings(text) {
     " Click Save to keep them.");
 }
 const HEX = /^#[0-9a-f]{6}$/i;
-const NUMBER_DEFAULT = { type: "number", decimals: 0, units: "", prefix: "", suffix: "", thousands: true, negative: "minus" };
+const NUMBER_DEFAULT = { type: "number", decimals: 0, units: "", prefix: "", suffix: "", pctSign: "%", thousands: true, negative: "minus" };
 function cleanNumberFormat(c) {
   const txt = s => typeof s === "string" ? s.replace(/[^\p{L}\p{N}\p{Sc} %.,()\/-]/gu, "").slice(0, 12) : "";
   const n = Math.round(Number(c.decimals));
@@ -2011,6 +2011,7 @@ function cleanNumberFormat(c) {
     decimals: isFinite(n) ? Math.min(10, Math.max(0, n)) : 0,
     units: ["", "K", "M", "B"].includes(c.units) ? c.units : "",
     prefix: txt(c.prefix), suffix: txt(c.suffix),
+    pctSign: typeof c.pctSign === "string" ? txt(c.pctSign) : "%",   // "" hides the sign; e.g. "pp" for percentage points
     thousands: c.thousands !== false,
     negative: c.negative === "paren" ? "paren" : "minus",
     positiveColor: HEX.test(c.positiveColor) ? c.positiveColor : "",
@@ -2027,7 +2028,8 @@ const locale = () => {
 function makeNumberFormat(c) {
   const pct = c.type === "percent";
   const div = pct ? 0.01 : ({ K: 1e3, M: 1e6, B: 1e9 }[c.units] || 1);
-  const unit = pct ? "%" : c.units;
+  const sign = c.pctSign ?? "%", pctLit = pct && sign !== "%";   // any sign but "%" is a literal; Excel then gets the value x100
+  const unit = pct ? sign : c.units;
   const nf = new Intl.NumberFormat(locale(), { minimumFractionDigits: c.decimals, maximumFractionDigits: c.decimals, useGrouping: c.thousands });
   const fn = v => {
     const body = nf.format(Math.abs(v) / div);
@@ -2037,9 +2039,10 @@ function makeNumberFormat(c) {
   };
   const lit = s => s ? '"' + s.replace(/"/g, "") + '"' : "";
   const num = (c.thousands ? "#,##0" : "0") + (c.decimals ? "." + "0".repeat(c.decimals) : "") +
-    (pct ? "%" : ",".repeat({ K: 1, M: 2, B: 3 }[c.units] || 0));
-  const pos = lit(c.prefix) + num + (pct ? "" : lit(c.units)) + lit(c.suffix);
+    (pct ? (pctLit ? "" : "%") : ",".repeat({ K: 1, M: 2, B: 3 }[c.units] || 0));
+  const pos = lit(c.prefix) + num + lit(pct ? (pctLit ? sign : "") : c.units) + lit(c.suffix);
   fn.xl = pos + ";" + (c.negative === "paren" ? "(" + pos + ")" : "-" + pos);
+  if (pctLit) fn.xlScale = 100;
   fn.withDec = k => makeNumberFormat({ ...c, decimals: Math.max(0, c.decimals + k) });
   return fn;
 }
@@ -2272,6 +2275,7 @@ function measureSectionHtml() {
     row("Decimal places", `<input type="number" min="0" max="10" data-mf="decimals" value="${c.decimals}"${off}>`) +
     row("Display units", `<select data-mf="units"${off || (c.type === "percent" ? " disabled" : "")}>` +
       [["", "None"], ["K", "Thousands (K)"], ["M", "Millions (M)"], ["B", "Billions (B)"]].map(([v, t]) => opt(v, t, c.units)).join("") + `</select>`) +
+    (c.type === "percent" ? row("Percent sign", `<input type="text" data-mf="pctSign" maxlength="12" placeholder="none" value="${esc(c.pctSign)}"${off}>`) : "") +
     row("Prefix", `<input type="text" data-mf="prefix" maxlength="12" placeholder="e.g. €" value="${esc(c.prefix)}"${off}>`) +
     row("Suffix", `<input type="text" data-mf="suffix" maxlength="12" value="${esc(c.suffix)}"${off}>`) +
     row("Thousands separator", `<input type="checkbox" data-mf="thousands"${c.thousands ? " checked" : ""}${off}>`) +
@@ -2578,7 +2582,7 @@ function gridSheet(XLSX, g, aoa) {
       const mi = rowLv.includes(MEAS) ? it.t[rowLv.indexOf(MEAS)] : colLv.includes(MEAS) ? c.t[colLv.indexOf(MEAS)] : -1;
       const meas = mi >= 0 && g.vis[mi];
       const fmt = meas ? g.fmtOf(mi) : null;
-      row.push(typeof cell.s === "number" && isFinite(cell.s) ? { t: "n", v: cell.s, z: (fmt && fmt.xl) || "General" } : cell.f || null);
+      row.push(typeof cell.s === "number" && isFinite(cell.s) ? { t: "n", v: cell.s * ((fmt && fmt.xlScale) || 1), z: (fmt && fmt.xl) || "General" } : cell.f || null);
     }
     aoa.push(row);
   });

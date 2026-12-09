@@ -224,7 +224,7 @@ One section is open at a time. Each collapsed section shows a short summary of i
 3. **Format**:
    - **Automatic (Tableau)**: the format set in Tableau. This is the default.
    - **Number**: decimal places, display units (K, M, B), prefix (e.g. €), suffix, thousands separator, negative style (-1234 or (1234)).
-   - **Percentage**: the value is treated as a fraction, so 0.123 shows as 12.3%.
+   - **Percentage**: the value is treated as a fraction, so 0.123 shows as 12.3%. **Percent sign** (default %) can be changed, e.g. to `pp` for percentage points (0.007 shows as 0.7pp), or cleared.
    - For a single parameter value, "Same as all values" uses the "All values" setting.
 4. The example line shows a real value from the sheet in the chosen format.
 
