@@ -27,7 +27,7 @@ Decisions already made with the user:
 index.html                          The whole extension: HTML, CSS and JS in one file
 pivot-grid.trex                     Viz extension manifest
 tableau.extensions.1.latest.min.js  Extensions API library, version 1.17 (from tableau/extensions-api)
-xlsx.full.min.js                    SheetJS 0.20.3 for Excel export (loaded on first export)
+xlsx.full.min.js                    SheetJS 0.20.3, no longer used by index.html (item 28)
 fonts/                              Noto Sans woff2 files (latin, latin-ext, italic) + OFL.txt licence
 HANDOVER.md                         This file
 ```
@@ -200,7 +200,7 @@ Status: `[ ]` open, `[x]` done. Answers to clarification questions are recorded 
 - `cellAt(fixed, measureIndex)` computes a value at any level of detail (cells, subtotals, grand totals) from the records, cached per set of fixed dims, using the measure's combine rule.
 - `axisItems(levels, vis, opt)` builds the ordered header paths of an axis, including total paths (`t[i] = -1` means "all members", `tot` = totalled level, -1 for grand). Grouped order sorts each level within its parent; ungrouped value or dimension sorts use `flatCmp` over all rows. Subtotal rows can't sit inside groups that a flat sort has split up, so they're hidden with a notice.
 - `buildGrid()` returns everything `render()` and `exportExcel()` need, so the export matches the screen exactly.
-- Excel: SheetJS (`xlsx.full.min.js`, 0.20.3, lazily loaded). Numbers are native values with a number format derived from Tableau's formatting (`inferFormat(...).xl`). Title rows hold the sheet name and export time. The file is named `<sheet>_<YYYY-MM-DD>.xlsx`.
+- Excel: own writer (`gridSheet`, `xlsxFile`, `zipFiles`; item 28). Numbers are native values with a number format derived from Tableau's formatting (`inferFormat(...).xl`). Title rows hold the sheet name and export time. The file is named `<sheet>_<YYYY-MM-DD>.xlsx`.
 - Still to confirm inside Tableau: downloads from a viz extension frame (Desktop and Cloud), and the parameter list.
 
 7. [x] **Parameter values as field names.** A field on the grid driven by a parameter (`Grid Level 1` <- `Kp.03 Grid Level 1 (P)`) shows the parameter's current value ("Operator") in headers, shelves, the field list, the Totals menu and the export.
@@ -286,6 +286,11 @@ Status: `[ ]` open, `[x]` done. Answers to clarification questions are recorded 
    - Compared row by row with the previous version in a browser with a mock worksheet. Works in Tableau Desktop (user-tested on Kp.03 without, and Kp.04 with load on open).
    - Without load on open, distinct counts with an LOD helper stay blank on closed groups, as before: only the total the helper is made for can be shown. With load on open, Tableau sends the count for each closed group.
    - Cloud viewers may not edit the Marks card (`spliceMarksCardFieldsAsync` fails with 403 PermissionDenied), so the grid can't add or remove Grid Level fields itself.
+28. [ ] **Row check and full export on load-on-open sheets** (not yet tested in Tableau). `<prefix> Row Count` on the Fields tile counts rows when the parameter holds `#2`, `#3`, … tokens and is 0 otherwise; the grid never shows it.
+    - Export to Excel (all rows), Expand all and layouts that open with whole levels count first. Up to `ASK_FROM` (100,000) rows they go on, up to `MAX_LOAD` (500,000) the message bar asks, above that nothing loads. Without Row Count the sheet behaves as before.
+    - The export loads everything into a second model, writes the file and puts the open groups back; the screen doesn't change.
+    - Whole levels are now `*3=Supplier` instead of `*3`, so picking another field in a dropdown doesn't load that whole field. **Workbooks with the old `*3` calcs must be updated.** Row Count repeats the Grid Level CASE formulas: add new dropdown values there too.
+    - SheetJS failed above roughly 125,000 rows, so the file is written by the grid itself, in blocks and compressed as a stream. Measured with 17 columns: 250,000 rows 10 s, 500,000 rows 23 s and 1.7 GB of memory, 950,000 rows 45 s and 2.5 GB.
 
 ### 8.0.1 To explore later: on-demand fields (no query until used)
 

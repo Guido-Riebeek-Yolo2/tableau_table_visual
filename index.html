@@ -126,6 +126,7 @@
   #notice { flex: none; padding: 5px 10px; background: #f2f7fa; color: var(--ink-2); border-bottom: 1px solid var(--line); }
   #notice:empty { display: none; }
   #notice.error { background: #fbf0ef; color: #a2403a; }
+  #notice.ask { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; background: #fdf6e3; color: var(--ink); }
   #pageBar { flex: none; display: flex; align-items: center; gap: 4px; padding: 4px 10px; border-bottom: 1px solid var(--line); background: var(--head); }
   #pageField, #pageCount { color: var(--ink-2); }
   #pageField { margin-right: 4px; }
@@ -513,7 +514,12 @@ const PARAM_NONE   = ["none", "(none)", "- none -", "-", "", "n/a"];
 const LEVEL_FIELD = /^(.*?)grid level (\d+)$/i;
 const OPEN_PARAM  = "open groups";
 const NOT_LOADED  = "(not loaded)";
-const TOKEN_END = "\u00a6", TOKEN_STEP = "\u00bb";   // \u00a62026-01-01\u00bbOperator A\u00a6*2\u00a6: one opened path, and all of level 2
+const TOKEN_END = "\u00a6", TOKEN_STEP = "\u00bb";   // \u00a62026-01-01\u00bbOperator A\u00a6*3=Supplier\u00a6: one opened path, and all of level 3 while it shows Supplier
+const COUNT_FIELD = "row count";   // "<prefix>Row Count" on Fields counts rows when the parameter holds \u00a6#2\u00a6, \u00a6#3\u00a6, ... (one per level)
+const isWhole = t => /^\*\d+=/.test(t), isCount = t => /^#\d+$/.test(t);
+const MAX_LOAD = 500000;   // rows the grid loads at most for Expand all and Export to Excel
+const ASK_FROM = 100000;   // above this many rows it asks the viewer first
+const ASK_WAIT_S = 300;    // time Tableau gets to count or load them
 const OPEN_WAIT_S = 60;   // after this long without new data, a group that should have opened counts as failed
 const PAGES_AT_ONCE = 4;   // pages of 10,000 rows requested from Tableau at the same time
 const MAX_PAGES = 400;
@@ -870,8 +876,8 @@ const visibleMeasures = (l = layout) => l.measures.filter(id => !l.hidden.includ
 const activeLevels = (list, vis) => list.filter(id => id === MEAS ? vis.length > 0 : !isOff(id));
 // Groups that can fold (Expand rows, Export all rows) need grouped rows and two or more row fields.
 const canOutline = (rowLv = activeLevels(layout.rows, visibleMeasures())) => layout.grouped && rowLv.filter(id => id !== MEAS).length > 1;
-// Export all rows needs every row in memory, which load on open avoids.
-const canExportAll = rowLv => canOutline(rowLv) && !lazyLevels();
+// Export all rows needs every row; a load-on-open sheet loads them for the export, if it can count them first.
+const canExportAll = rowLv => canOutline(rowLv) && (!lazyLevels() || counted != null);
 const levelName = id => id === MEAS ? "Measure Names" : model.dims[model.dimPos.get(id)].label;
 const totalAtEnd = key => (layout.totals.positions || {})[key] === "end" ||
   (!(key in (layout.totals.positions || {})) && layout.totals.atEnd);
@@ -1021,6 +1027,7 @@ const numOrNull = c => typeof c.s === "number" && isFinite(c.s) ? c.s : null;
    tot: null for data paths, else the level being totalled (-1 = grand total).
   opt: { sub: Set of levels with subtotals, grand, atEnd(L), includeMeasure(i), hasMeasures, order(L, prefix, members), flatCmp, fold: { can(L), open(L, prefix, tuples) }, records }
    A closed group is one row per measure at that level (fold: L), like a subtotal without the Total label. */
+const addAll = (to, from) => { for (const x of from) to.push(x); };   // push(...from) fails on lists of 100,000 or more
 function axisItems(levels, vis, opt) {
   const tuples = axisTuples(levels, vis, opt.records);
   const measAt = levels.indexOf(MEAS);
@@ -1047,7 +1054,8 @@ function axisItems(levels, vis, opt) {
           // inside it one outline level deeper. They replace this level's subtotals.
           const inner = walk(groups.get(m), L + 1, p);
           inner.forEach(it => { it.depth = (it.depth || 0) + 1; });
-          out.push(...totalsFor(L, p, false).map(it => ({ ...it, tot: null, fold: L })), ...inner);
+          addAll(out, totalsFor(L, p, false).map(it => ({ ...it, tot: null, fold: L })));
+          addAll(out, inner);
           continue;
         }
         if (opt.fold && opt.fold.can(L) && !opt.fold.open(L, p, groups.get(m))) {
@@ -1056,7 +1064,7 @@ function axisItems(levels, vis, opt) {
         }
         const inner = walk(groups.get(m), L + 1, p);
         const tots = opt.sub.has(L) ? totalsFor(L, p) : [];
-        out.push(...(opt.atEnd(L) ? inner.concat(tots) : tots.concat(inner)));
+        addAll(out, opt.atEnd(L) ? inner.concat(tots) : tots.concat(inner));
       }
       return out;
     };
@@ -1468,6 +1476,7 @@ function showNotice(g, failed) {
     model.ambiguous && model.ambiguous.length
       ? `${model.ambiguous.join(", ")} match${model.ambiguous.length > 1 ? "" : "es"} several parameters. Choose the right one under Format › Parameter names.` : ""
   ].filter(Boolean).join(" ");
+  if (note) return showNote();
   setNotice(loadWarning || msg, !!(loadWarning || failed));
 }
 
@@ -1568,6 +1577,33 @@ function showEmpty(title, text) {
   diag();
 }
 let baseNotice = "", baseError = false;   // persistent message, e.g. demo mode
+let note = null;   // result of a row check or export: stays through redraws until the viewer or a filter changes something
+function say(text, error = false, key = "") {
+  note = text ? { text, error, key, seen: 0 } : null;
+  setNotice(text, error);
+}
+// A question in the message bar (Tableau blocks pop-ups). Resolves with true, false, or a new row count when the filters change.
+function askViewer(text, yes) {
+  return new Promise(resolve => {
+    const mine = { text, error: false, key: "", seen: 0, buttons: [], answer: v => { if (note !== mine) return; say(""); resolve(v); } };
+    const button = (label, cls, v) => {
+      const b = document.createElement("button");
+      b.className = cls; b.textContent = label; b.onclick = () => mine.answer(v);
+      return b;
+    };
+    mine.buttons = [button(yes, "tool primary", true), button("Cancel", "tool", false)];
+    note = mine;
+    showNote();
+    markReady();
+  });
+}
+function showNote() {
+  const box = $("notice");
+  if (note.buttons && note.buttons[0].parentNode === box) return;   // redrawing would drop the keyboard focus
+  setNotice(note.text, note.error);
+  if (note.buttons) { box.className = "ask"; box.append(...note.buttons); }
+}
+const asked = () => !!note && !!note.answer;
 function setNotice(text, isError) {
   $("notice").textContent = text || baseNotice;
   $("notice").className = (text ? isError : baseError) ? "error" : "";
@@ -1674,6 +1710,7 @@ $("btnResetLayout").onclick = () => {
 function commit(next, movedId) {
   if (JSON.stringify(next) === JSON.stringify(layout)) return;
   if (!confirmBigLoad(next)) return;
+  if (!busy) note = null;
   layout = next;
   render();
   syncOpenGroups(true);
@@ -1757,7 +1794,7 @@ function toggleFold(key) {
 // byGroup: rows start with the levels in order, so data can load group by group. Any other arrangement
 // (a level on Columns or Pages, levels out of order, Group rows off) needs whole levels: `all` lists them.
 function lazyLevels(l = layout) {
-  if (!model || !l) return null;
+  if (!model || !l || allRows) return null;
   const byNum = new Map();
   let prefix = null;
   for (const d of model.dims) {
@@ -1783,8 +1820,13 @@ function lazyLevels(l = layout) {
     }
   } else deepest = Math.max(0, ...[...rows, ...other].map(num));
   const all = [];
-  for (let n = 2; n <= deepest; n++) all.push("*" + n);
+  for (let n = 2; n <= deepest; n++) all.push(wholeToken(chain, n));
   return { param, chain, num, byGroup, all, deepest };
+}
+// Names what the level shows, so choosing another field for it doesn't load that whole field at once.
+function wholeToken(chain, n) {
+  const p = params.find(p => p.name === model.dims[model.dimPos.get(chain[n - 1])].param);
+  return `*${n}=${p ? p.currentValue?.value ?? "" : ""}`;
 }
 // What the parameter must hold for the group at row level L with path t to have its rows: one path per level
 // that has to load. Levels set to None sit in the path as empty text, as in the calcs.
@@ -1795,7 +1837,7 @@ function openTokens(lazy, rowLv, L, t) {
     const i = rowLv.indexOf(id);
     return i >= 0 && i <= L ? model.dims[model.dimPos.get(id)].raws[t[i]] : "";
   });
-  // The path of length k loads level k + 1; "*n" already covers the levels up to `deepest`.
+  // The path of length k loads level k + 1; whole levels already cover the ones up to `deepest`.
   return path.map((_, i) => path.slice(0, i + 1).join(TOKEN_STEP)).filter((_, i) => i + 2 > lazy.deepest);
 }
 const tokensOf = v => new Set(String(v ?? "").split(TOKEN_END).filter(x => x !== ""));
@@ -1808,13 +1850,22 @@ const openValue = lazy => String(lazy.param.currentValue?.value ?? "");
 // what is missing, and keeps what another copy of this sheet added, so two copies never undo each other.
 async function syncOpenGroups(exact) {
   const lazy = lazyLevels();
-  if (!lazy || !lastGrid || !lastGrid.lazy || !tableauReady) return;
+  if (!lazy || !lastGrid || !lastGrid.lazy || !tableauReady || busy) return;
   if (openPushing) { openAgain = openAgain || exact; return; }
-  const have = tokensOf(openValue(lazy)), want = new Set(lastGrid.wantOpen);
-  if (covers(have, want) && (!exact || have.size === want.size)) return;
-  if (!exact && openValue(lazy) !== openLast) have.forEach(t => want.add(t));
+  const have = tokensOf(openValue(lazy)), want = new Set(lastGrid.wantOpen), counting = [...have].some(isCount);
+  if (covers(have, want) && !counting && (!exact || have.size === want.size)) { beforeLoad = null; return; }
+  const whole = tokenText(new Set([...want].filter(t => isWhole(t) && !have.has(t))));
+  if (whole && counted != null && whole !== loadAllowed) {
+    if (note && note.key === whole) return;   // refused before, and nothing changed since
+    return checkLoad(lazy, whole);
+  }
+  loadAllowed = ""; beforeLoad = null;
+  if (!exact && openValue(lazy) !== openLast) have.forEach(t => { if (!isCount(t)) want.add(t); });
   const text = tokenText(want);
   if (!exact && openError && text === openLast) return;   // don't repeat a change Tableau just refused
+  await pushOpen(lazy, text);
+}
+async function pushOpen(lazy, text) {
   openPushing = true; openError = ""; openLast = text; openSince = Date.now(); openPushSeq++;
   clearTimeout(openTimer);
   openTimer = setTimeout(() => { openSince = 0; if (model) render(); }, OPEN_WAIT_S * 1000);
@@ -1829,6 +1880,104 @@ async function syncOpenGroups(exact) {
   openPushing = false;
   if (openAgain) { openAgain = false; syncOpenGroups(true); }
 }
+
+/* ---------- row check: Tableau counts the rows before whole levels are loaded ----------
+   Needs the calculation "<prefix>Row Count" on Fields (LOAD_ON_OPEN.md). It is 0 until the parameter asks for a count.
+   Used by Expand all, by layouts that open with whole levels, and by Export to Excel. */
+let lastCount = null;
+let counted = null;      // what Row Count says in the latest data; null = the sheet doesn't have it
+let asking = null;       // the answer the grid waits for: { rows: all rows instead of a count, done(value), fail(error) }
+let busy = false;        // a check or export is using the parameter
+let allRows = false;     // `model` holds every row for the export, not what is on screen
+let loadAllowed = "", beforeLoad = null;   // whole levels that passed the check; the layout to go back to if they don't
+let bigAllowed = false;  // the viewer agreed to more than ASK_FROM rows for them
+const count = n => n.toLocaleString("en-US");
+const pause = ms => new Promise(r => setTimeout(r, ms));
+
+// Puts `tokens` in the parameter and resolves with the data that answers it (see loadFromTableau).
+function askTableau(lazy, tokens, rows) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => ask.fail(new Error("Tableau took too long to answer")), ASK_WAIT_S * 1000);
+    const end = f => v => { if (asking !== ask) return; clearTimeout(timer); asking = null; f(v); };
+    const ask = asking = { rows, done: end(resolve), fail: end(reject) };
+    const text = tokenText(new Set(tokens));
+    if (text === openValue(lazy)) refreshFromTableau();   // no change, so Tableau wouldn't send anything
+    else lazy.param.changeValueAsync(text).then(loadParams).catch(e => ask.fail(e instanceof Error ? e : new Error(String(e))));
+  });
+}
+async function countRows(lazy, deepest) {
+  while (openPushing || loading || reloadQueued) await pause(50);
+  const tokens = [...tokensOf(openValue(lazy))].filter(t => !isCount(t));
+  for (let n = 2; n <= deepest; n++) tokens.push("#" + n);
+  return askTableau(lazy, tokens, false);
+}
+// May this many rows be loaded? over and question: texts for a row count. Asks again when the filters change meanwhile.
+async function allowed(n, { over, question, yes, key }) {
+  for (;;) {
+    if (n > MAX_LOAD) { say(over(count(n)), true, key); return false; }
+    if (n <= ASK_FROM) return true;
+    const answer = await askViewer(question(count(n)), yes);
+    if (typeof answer !== "number") return answer;
+    n = answer;
+  }
+}
+async function checkLoad(lazy, whole) {
+  busy = true; bigAllowed = false;
+  exportButtons(false);
+  say(`Counting the rows down to ${levelName(lazy.chain[lazy.deepest - 1])}\u2026`);
+  let ok = false;
+  try {
+    const n = await countRows(lazy, lazy.deepest);
+    ok = await allowed(n, { key: whole, yes: "Load them",
+      over: n => `This would load ${n} rows, and the grid can load ${count(MAX_LOAD)}. Filter the data first, or open groups one by one.`,
+      question: n => `This loads ${n} rows, which can take a while. Do you want to continue?` });
+    bigAllowed = ok && n > ASK_FROM;
+  } catch (e) { say(`The rows couldn't be counted: ${e.message}. Open groups one by one, or try again.`, true, whole); }
+  busy = false;
+  exportButtons(true);
+  if (ok) { note = null; loadAllowed = whole; return syncOpenGroups(true); }
+  const back = beforeLoad || (lazy.byGroup ? { ...structuredClone(layout), open: { depth: 0, flip: [] } } : null);
+  beforeLoad = null;
+  if (back) { layout = back; render(); rememberLayout(); }
+  const now = lazyLevels();
+  if (now) await pushOpen(now, tokenText(back ? lastGrid.wantOpen : new Set([...tokensOf(openValue(now))].filter(t => !isCount(t)))));
+}
+const EXPORT_TEXTS = { yes: "Export", over: n => `This export has ${n} rows, and the most it can hold is ${count(MAX_LOAD)}. Filter the data first, then export again.`,
+  question: n => `This export has ${n} rows, which can take a while. Do you want to continue?` };
+async function startExport(all) {
+  if (!model || !layout || noRows || busy || exporting) return;
+  all = all && canExportAll();
+  const lazy = all ? lazyLevels() : null;
+  busy = true;
+  exportButtons(false);
+  try {
+    if (lazy && model.dims.some(d => d.closed >= 0)) await exportAllRows(lazy);
+    else {
+      if (await allowed(all ? model.records.length : lastGrid.rowItems.length, EXPORT_TEXTS)) await exportExcel(all);
+      if (note) note.seen = Date.now();   // no data follows, so the next change of filters clears the message
+    }
+  } catch (e) {
+    say(`Export failed: ${e.message}. Try again, or filter the data first.`, true);
+    console.error(e);
+  }
+  busy = false;
+  exportButtons(true);
+  await syncOpenGroups(true);
+  markReady();
+}
+// Export all rows on a load-on-open sheet: count, load everything and write the file; startExport goes back to the open groups.
+async function exportAllRows(lazy) {
+  say("Counting the rows for the export\u2026");
+  const n = await countRows(lazy, lazy.chain.length);
+  if (!await allowed(n, EXPORT_TEXTS)) return;
+  say(`Loading ${count(counted || n)} rows for the export\u2026`);
+  const full = await askTableau(lazy, lazy.chain.slice(1).map((_, i) => wholeToken(lazy.chain, i + 2)), true);
+  if (!full) return say("");   // the filters changed and leave no rows
+  const shown = model;
+  model = full; allRows = true;
+  try { await exportExcel(true); }
+  finally { model = shown; allRows = false; render(); }
+}
 // Data read after the last change has arrived: groups still without rows aren't loading any more.
 function openLoaded(seq) { if (seq === openPushSeq && !openPushing) openSince = 0; }
 const openWaiting = () => !!openSince && !!lastGrid && !!lastGrid.lazy && (openPushing || lastGrid.fold.waiting.size > 0);
@@ -1842,6 +1991,10 @@ function openFailed(g) {
 let bigLoadAsked = "";
 function confirmBigLoad(next) {
   const now = lazyLevels(), then = lazyLevels(next);
+  if (then && counted != null) {   // the sheet can count its rows, so checkLoad decides
+    if (then.deepest > (now ? now.deepest : 0)) beforeLoad = beforeLoad || layout;
+    return true;
+  }
   if (!then || then.deepest < 3 || then.deepest <= (now ? now.deepest : 0)) { bigLoadAsked = ""; return true; }
   const ask = JSON.stringify(next);
   if (bigLoadAsked === ask) { bigLoadAsked = ""; return true; }
@@ -2749,29 +2902,88 @@ $("fpBody").addEventListener("change", e => {
 });
 $("btnFormat").onclick = openFormat;
 
-/* ---------- Excel export: exactly what's on screen ---------- */
-function loadXlsx() {
-  if (window.XLSX) return Promise.resolve(window.XLSX);
-  return new Promise((resolve, reject) => {
-    const sc = document.createElement("script");
-    sc.src = "./xlsx.full.min.js";
-    sc.onload = () => resolve(window.XLSX);
-    sc.onerror = () => reject(new Error("the Excel library (xlsx.full.min.js) didn't load"));
-    document.head.appendChild(sc);
-  });
+/* ---------- Excel export: exactly what's on screen ----------
+   An .xlsx file is a zip with XML files. The sheet is written in blocks of rows and compressed as a stream,
+   because one text or list can't hold a large sheet. */
+const XL_ROWS = 1048576;   // rows in an Excel sheet
+const XL_NS = "http://schemas.openxmlformats.org/", XL_HEAD = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n`;
+const xlCol = i => { let s = ""; for (i++; i > 0; i = Math.floor((i - 1) / 26)) s = String.fromCharCode(65 + (i - 1) % 26) + s; return s; };
+// Characters XML can't hold are left out; an Excel cell holds up to 32,767 characters.
+const xlText = v => String(v).slice(0, 32767).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g, "")
+  .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+// Gives the browser a turn, so the page doesn't freeze. Timers are slowed down in background tabs, messages aren't.
+const breathe = () => new Promise(r => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); r(); }; c.port2.postMessage(0); });
+
+const CRC = Uint32Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ n >>> 1 : n >>> 1; return n; });
+const canDeflate = () => { try { return !!new CompressionStream("deflate-raw"); } catch (e) { return false; } };
+async function zipFiles(files) {   // files: [[path, text or Blob]]
+  const deflate = canDeflate(), body = [], index = [];
+  let at = 0;
+  const bytes = fields => {   // fields: [[size, value]], little-endian
+    const out = new Uint8Array(fields.reduce((n, f) => n + f[0], 0));
+    let i = 0;
+    for (const [size, v] of fields) for (let k = 0; k < size; k++) out[i++] = v >>> 8 * k & 255;
+    return out;
+  };
+  for (const [path, content] of files) {
+    const name = new TextEncoder().encode(path), raw = new Blob([content]);
+    let crc = -1;
+    let flow = raw.stream().pipeThrough(new TransformStream({ transform(part, out) {
+      for (let i = 0; i < part.length; i++) crc = CRC[(crc ^ part[i]) & 255] ^ crc >>> 8;
+      out.enqueue(part);
+    } }));
+    if (deflate) flow = flow.pipeThrough(new CompressionStream("deflate-raw"));
+    const packed = await new Response(flow).blob();
+    const about = [[2, 20], [2, 0x800], [2, deflate ? 8 : 0], [2, 0], [2, 33], [4, ~crc], [4, packed.size], [4, raw.size], [2, name.length], [2, 0]];
+    const head = bytes([[4, 0x04034b50], ...about]);
+    body.push(head, name, packed);
+    index.push(bytes([[4, 0x02014b50], [2, 20], ...about, [2, 0], [2, 0], [2, 0], [4, 0], [4, at]]), name);
+    at += head.length + name.length + packed.size;
+  }
+  const end = bytes([[4, 0x06054b50], [2, 0], [2, 0], [2, files.length], [2, files.length], [4, index.reduce((n, x) => n + x.length, 0)], [4, at], [2, 0]]);
+  return new Blob([...body, ...index, end], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
 }
+// sheets: [{ name, xml: Blob }]; formats: number formats, where style 0 is General and style n is formats[n - 1]
+function xlsxFile(sheets, formats) {
+  const each = f => sheets.map((s, i) => f(i + 1, s)).join("");
+  const part = "application/vnd.openxmlformats-officedocument.spreadsheetml.", rel = XL_NS + "officeDocument/2006/relationships";
+  return zipFiles([
+    ["[Content_Types].xml", `${XL_HEAD}<Types xmlns="${XL_NS}package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+      `<Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="${part}sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="${part}styles+xml"/>` +
+      each(n => `<Override PartName="/xl/worksheets/sheet${n}.xml" ContentType="${part}worksheet+xml"/>`) + `</Types>`],
+    ["_rels/.rels", `${XL_HEAD}<Relationships xmlns="${XL_NS}package/2006/relationships"><Relationship Id="rId1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+    ["xl/workbook.xml", `${XL_HEAD}<workbook xmlns="${XL_NS}spreadsheetml/2006/main" xmlns:r="${rel}"><sheets>` + each((n, s) => `<sheet name="${xlText(s.name)}" sheetId="${n}" r:id="rId${n}"/>`) + `</sheets></workbook>`],
+    ["xl/_rels/workbook.xml.rels", `${XL_HEAD}<Relationships xmlns="${XL_NS}package/2006/relationships">` + each(n => `<Relationship Id="rId${n}" Type="${rel}/worksheet" Target="worksheets/sheet${n}.xml"/>`) +
+      `<Relationship Id="rId${sheets.length + 1}" Type="${rel}/styles" Target="styles.xml"/></Relationships>`],
+    ["xl/styles.xml", `${XL_HEAD}<styleSheet xmlns="${XL_NS}spreadsheetml/2006/main">` +
+      (formats.length ? `<numFmts count="${formats.length}">${formats.map((f, i) => `<numFmt numFmtId="${164 + i}" formatCode="${xlText(f)}"/>`).join("")}</numFmts>` : "") +
+      `<fonts count="1"><font><sz val="12"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>` +
+      `<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
+      `<cellXfs count="${formats.length + 1}"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>` +
+      formats.map((_, i) => `<xf numFmtId="${164 + i}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`).join("") +
+      `</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`],
+    ...sheets.map((s, i) => [`xl/worksheets/sheet${i + 1}.xml`, s.xml])
+  ]);
+}
+function saveFile(blob, name) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+const exportButtons = on => [$("btnExport"), $("btnExportMore")].forEach(b => { b.disabled = !on; });
 
 // all: every group expanded, with Excel outline (+/−) buttons to fold them. Otherwise the grid as shown.
 async function exportExcel(all = false) {
-  if (!model || !layout || noRows) return;
-  const btns = [$("btnExport"), $("btnExportMore")];
-  btns.forEach(b => { b.disabled = true; });
+  if (!model || !layout || noRows || exporting) return;
+  exporting = true;
+  exportButtons(false);
+  $("app").inert = true;   // the grid must not change while its rows are being written
   try {
-    const XLSX = await loadXlsx();
     const title = worksheet ? worksheet.name : "Pivot Grid";
     const now = new Date();
-    const wb = XLSX.utils.book_new();
-    const used = new Set();
+    const used = new Set(), sheets = [], formats = [];
+    const styleOf = f => { if (f === "General") return 0; let i = formats.indexOf(f); if (i < 0) i = formats.push(f) - 1; return i + 1; };
     // Excel sheet names: max 31 characters, no \ / ? * : [ ], unique ignoring case, "History" is reserved.
     const sheetName = name => {
       const base = String(name).replace(/[\\/?*:[\]]/g, " ").replace(/^'+|'+$/g, "").trim().slice(0, 31) || "Sheet";
@@ -2780,34 +2992,56 @@ async function exportExcel(all = false) {
       used.add(n.toLowerCase());
       return n;
     };
-    const pages = pageList();
-    if (pages.length) {
-      pages.forEach((p, i) => {
-        const g = buildGrid(p.key, i > 0, all);
-        const sub = g.pageLv.map((id, j) => `${levelName(id)}: ${p.labels[j]}`).join(", ");
-        XLSX.utils.book_append_sheet(wb, gridSheet(XLSX, g, [[title], [sub], ["Exported " + now.toLocaleString()], []]), sheetName(p.name));
-      });
-    } else {
-      XLSX.utils.book_append_sheet(wb, gridSheet(XLSX, buildGrid(curPage, false, all), [[title], ["Exported " + now.toLocaleString()], []]), sheetName(title));
+    const pages = pageList(), stamp = "Exported " + now.toLocaleString();
+    let rows = 0;
+    for (const [i, p] of (pages.length ? pages : [null]).entries()) {
+      const g = buildGrid(p ? p.key : curPage, i > 0, all);
+      const intro = p ? [title, g.pageLv.map((id, j) => `${levelName(id)}: ${p.labels[j]}`).join(", "), stamp, null] : [title, stamp, null];
+      sheets.push({ name: sheetName(p ? p.name : title), xml: await gridSheet(g, intro, styleOf) });
+      rows += g.rowItems.length;
     }
-    const day = now.toISOString().slice(0, 10);
-    XLSX.writeFile(wb, `${title.replace(/[\\/:*?"<>|]+/g, "_")}_${day}${all ? "_all" : ""}.xlsx`);
+    if (rows > DRAW_ALL_UP_TO) { say("Making the Excel file\u2026"); await breathe(); }
+    const file = await xlsxFile(sheets, formats);
+    saveFile(file, `${title.replace(/[\\/:*?"<>|]+/g, "_")}_${now.toISOString().slice(0, 10)}${all ? "_all" : ""}.xlsx`);
+    if (rows > DRAW_ALL_UP_TO) say(`Exported ${count(rows)} rows to Excel.`);
   } catch (err) {
-    setNotice("Export failed: " + err.message + ". Try again, or reload the sheet.", true);
+    say("Export failed: " + err.message + ". Try again, or reload the sheet.", true);
     console.error(err);
   } finally {
-    btns.forEach(b => { b.disabled = false; });
+    exporting = false;
+    exportButtons(!busy);
+    $("app").inert = false;
+    if (lateData) { lateData = false; if (!allRows) refreshFromTableau(); }
   }
 }
-function gridSheet(XLSX, g, aoa) {
+// One sheet as XML. intro: texts above the grid, one per row.
+async function gridSheet(g, intro, styleOf) {
   const { rowLv, colLv, rowItems, colItems, text } = g;
   const nRH = Math.max(rowLv.length, 1), nCH = Math.max(colLv.length, 1);
-  const merges = [], top = aoa.length;
-  const merge = (r, c, rows, cols) => { if (rows > 1 || cols > 1) merges.push({ s: { r, c }, e: { r: r + rows - 1, c: c + cols - 1 } }); };
+  const top = intro.length, size = top + nCH + 1 + rowItems.length;
+  if (size > XL_ROWS) throw new Error(`the sheet needs ${count(size)} rows and Excel can hold ${count(XL_ROWS)}`);
+  const letters = Array.from({ length: nRH + colItems.length }, (_, i) => xlCol(i)), widths = letters.map(() => 8);
+  const merges = [], blocks = [];
+  let xml = "", at = 0;   // rows written so far
+  const merge = (r, c, rows, cols) => { if (rows > 1 || cols > 1) merges.push(`<mergeCell ref="${letters[c]}${r + 1}:${letters[c + cols - 1]}${r + rows}"/>`); };
+  // cells: text, { v: number, z: number format }, or null
+  const put = (cells, depth) => {
+    at++;
+    let row = "";
+    cells.forEach((c, i) => {
+      if (c == null || c === "") return;
+      const num = typeof c === "object";
+      if (at > top && widths[i] < 60) widths[i] = Math.min(60, Math.max(widths[i], String(num ? c.v : c).length + 2));
+      row += num ? `<c r="${letters[i]}${at}" s="${styleOf(c.z)}"><v>${c.v}</v></c>`
+        : `<c r="${letters[i]}${at}" t="inlineStr"><is><t xml:space="preserve">${xlText(c)}</t></is></c>`;
+    });
+    if (row || depth) xml += `<row r="${at}"${depth ? ` outlineLevel="${Math.min(7, depth)}"` : ""}>${row}</row>`;   // Excel allows 7 outline levels
+  };
+  intro.forEach(t => put([t]));
 
   const cFD = firstDiff(colItems.map(c => c.t)), rFD = firstDiff(rowItems.map(r => r.t));
   for (let L = 0; L < nCH; L++) {
-    const row = new Array(nRH + colItems.length).fill(null);
+    const row = letters.map(() => null);
     row[0] = colLv[L] ? levelName(colLv[L]) : "";
     merge(top + L, 0, 1, nRH);
     const runs = runLens(cFD, L);
@@ -2816,9 +3050,9 @@ function gridSheet(XLSX, g, aoa) {
       row[nRH + c] = colLv.length ? text(colLv, colItems[c], L) : "";
       merge(top + L, nRH + c, 1, runs[c]);
     }
-    aoa.push(row);
+    put(row);
   }
-  aoa.push(rowLv.map(levelName));
+  put(rowLv.map(levelName));
   const rRuns = rowLv.map((_, i) => runLens(rFD, i));
   // Outline: a foldable level's label sits only on its group's summary rows (merged when there is one per measure),
   // so folding a group in Excel never cuts through a merged cell.
@@ -2829,11 +3063,10 @@ function gridSheet(XLSX, g, aoa) {
     while (same(r + n)) n++;
     return n;
   };
-  const rowsMeta = [];
-  rowItems.forEach((it, r) => {
-    const row = [];
-    const at = aoa.length;
-    if (g.outline && it.depth) rowsMeta[at] = { level: Math.min(7, it.depth) };   // Excel allows 7 outline levels
+  const rowMeas = rowLv.indexOf(MEAS), colMeas = colLv.indexOf(MEAS);
+  let turn = performance.now();
+  for (let r = 0; r < rowItems.length; r++) {
+    const it = rowItems[r], row = [];
     for (let i = 0; i < nRH; i++) {
       if (!rowLv.length) { row.push(null); continue; }
       const n = g.outline && g.fold.can(i) && it.t[i] >= 0 ? headRun(i, r) : layout.grouped ? rRuns[i][r] : 1;
@@ -2842,30 +3075,30 @@ function gridSheet(XLSX, g, aoa) {
     }
     for (const c of colItems) {
       const cell = g.cell(it, c);
-      const mi = rowLv.includes(MEAS) ? it.t[rowLv.indexOf(MEAS)] : colLv.includes(MEAS) ? c.t[colLv.indexOf(MEAS)] : -1;
-      const meas = mi >= 0 && g.vis[mi];
-      const fmt = meas ? g.fmtOf(mi) : null;
-      row.push(typeof cell.s === "number" && isFinite(cell.s) ? { t: "n", v: cell.s * ((fmt && fmt.xlScale) || 1), z: (fmt && fmt.xl) || "General" } : cell.f || null);
+      const mi = rowMeas >= 0 ? it.t[rowMeas] : colMeas >= 0 ? c.t[colMeas] : -1;
+      const fmt = mi >= 0 && g.vis[mi] ? g.fmtOf(mi) : null;
+      row.push(typeof cell.s === "number" && isFinite(cell.s) ? { v: cell.s * ((fmt && fmt.xlScale) || 1), z: (fmt && fmt.xl) || "General" } : cell.f || null);
     }
-    aoa.push(row);
-  });
-
-  const ws = XLSX.utils.aoa_to_sheet(aoa);
-  ws["!merges"] = merges;
-  if (g.outline) { ws["!rows"] = rowsMeta; ws["!outline"] = { above: true }; }   // summary rows sit above their group
-  const width = i => Math.min(60, Math.max(8, ...aoa.slice(top).map(r => {
-    const v = r[i]; return v == null ? 0 : String(typeof v === "object" ? (v.v ?? "") : v).length + 2;
-  })));
-  ws["!cols"] = Array.from({ length: nRH + colItems.length }, (_, i) => ({ wch: width(i) }));
-  return ws;
+    put(row, g.outline ? it.depth : 0);
+    if (r % 1000 === 999) {
+      blocks.push(new Blob([xml])); xml = "";
+      if (performance.now() - turn > 250) { say(`Writing row ${count(r + 1)} of ${count(rowItems.length)}\u2026`); await breathe(); turn = performance.now(); }
+    }
+  }
+  const depth = g.outline ? Math.min(7, rowItems.reduce((d, it) => Math.max(d, it.depth || 0), 0)) : 0;
+  return new Blob([`${XL_HEAD}<worksheet xmlns="${XL_NS}spreadsheetml/2006/main">`,
+    g.outline ? `<sheetPr><outlinePr summaryBelow="0"/></sheetPr>` : "",   // summary rows sit above their group
+    `<sheetFormatPr defaultRowHeight="16"${depth ? ` outlineLevelRow="${depth}"` : ""}/>`,
+    `<cols>${widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w + 0.83203125}" customWidth="1"/>`).join("")}</cols><sheetData>`,
+    ...blocks, xml, `</sheetData>`, merges.length ? `<mergeCells count="${merges.length}">` : "", ...merges, merges.length ? `</mergeCells>` : "", `</worksheet>`]);
 }
 // The main button exports all rows; where nothing can fold (Group rows off, one row field) that equals the grid as shown.
-$("btnExport").onclick = () => exportExcel(!!model && !!layout && canExportAll());
+$("btnExport").onclick = () => startExport(true);
 function renderExportMenu() {
   const ok = !!model && canExportAll(), lazy = !!model && !!lazyLevels();
   $("exportMenu").innerHTML =
     `<button class="mi" data-export="all"${ok ? "" : " disabled"}><b>Export all rows</b>` +
-    `<span>${ok ? "Default. Every group expanded, with Excel's + and − buttons to fold them"
+    `<span>${ok ? "Default. Every group expanded, with Excel's + and − buttons to fold them" + (lazy ? ". Closed groups are loaded first" : "")
       : lazy ? "Not on this sheet: rows load when you open a group. Open the groups you need, then use Export as shown"
       : "Needs Group rows on and two or more fields on Rows"}</span></button>` +
     `<button class="mi" data-export="shown"><b>Export as shown</b><span>Only what is on screen, collapsed groups stay collapsed</span></button>`;
@@ -2875,7 +3108,7 @@ $("exportMenu").addEventListener("click", e => {
   const b = e.target.closest("[data-export]");
   if (!b || b.disabled) return;
   toggleMenu("export", false);
-  exportExcel(b.dataset.export === "all");
+  startExport(b.dataset.export === "all");
 });
 
 function foldSide(folded) {
@@ -3099,7 +3332,8 @@ async function readPages(reader) {
   const worker = async () => {
     while (next < count && !failed && !reloadQueued) {
       const i = next++;
-      try { pages[i] = await reader.getPageAsync(i); }
+      // Tableau's cells are large, so each page is reduced to what the grid needs as it arrives.
+      try { const page = await reader.getPageAsync(i); pages[i] = { columns: page.columns, data: page.data.map(row => row.map(cellOf)) }; }
       catch (e) { failed = true; throw e; }
     }
   };
@@ -3119,9 +3353,30 @@ async function loadFromTableau(seq) {
     const ax = ENC_AXIS[e.id];
     if (ax && e.field) enc[ax].push(e.field.name);
   }
+  // Row Count next to an Open Groups parameter with the same prefix is for the row check, never on the grid.
+  const isRowCount = n => { const m = norm(stripAgg(n)); return m.endsWith(COUNT_FIELD) &&
+    params.some(p => norm(p.name).replace(/\s*\(p\)$/, "") === norm(m.slice(0, -COUNT_FIELD.length) + OPEN_PARAM)); };
+  const countName = Object.values(enc).flat().find(isRowCount);
+  const openP = countName && params.find(p => norm(p.name).includes(OPEN_PARAM));
+  for (const ax of Object.keys(enc)) enc[ax] = enc[ax].filter(n => !isRowCount(n));
 
   const reader = await worksheet.getSummaryDataReaderAsync(undefined, { ignoreSelection: true, applyWorksheetFormatting: true });
   let table;
+  if (asking && asking.rows && reader.totalRowCount > MAX_LOAD) {
+    const n = reader.totalRowCount;
+    await reader.releaseAsync();
+    asking.fail(new Error(`it has ${count(n)} rows, and the most it can hold is ${count(MAX_LOAD)}`));
+    return;
+  }
+  // Whole levels were loaded for other filters, and now they are too many rows: close them, and syncOpenGroups counts and asks again.
+  if (openP && !asking && !busy && reader.totalRowCount > (bigAllowed ? MAX_LOAD : ASK_FROM)) {
+    const tokens = [...tokensOf(openP.currentValue?.value)];
+    if (tokens.some(isWhole)) {
+      await reader.releaseAsync();
+      await openP.changeValueAsync(tokenText(new Set(tokens.filter(t => !isWhole(t)))));
+      return;
+    }
+  }
   // Asking for a page fails when there are no rows, so an empty result is recognised by its count.
   const empty = reader.totalRowCount === 0;
   try { table = empty ? { columns: [], data: [] } : await readPages(reader); }
@@ -3129,10 +3384,16 @@ async function loadFromTableau(seq) {
   if (!table) return;   // refreshFromTableau starts over with the newer data
 
   noRows = empty && Object.values(enc).some(list => list.length);
-  if (noRows) { loadWarning = ""; openLoaded(seq); render(); return; }
+  if (noRows) { loadWarning = ""; openLoaded(seq); if (asking) asking.done(asking.rows ? null : 0); if (asked()) note.answer(0); render(); return; }
 
   const cols = table.columns, used = new Set(), missing = [];
   const dims = [], measures = [];
+  const countCol = countName && matchColumn(countName, cols);
+  counted = countCol ? table.data.reduce((sum, row) => sum + (Number(row[countCol.index].s) || 0), 0) : null;
+  if (countCol) used.add(countCol.index);
+  if (asking && !asking.rows && counted) asking.done(counted);
+  else if (asked() && counted && counted !== lastCount) note.answer(counted);
+  lastCount = counted;
   const claim = name => {
     const c = matchColumn(name, cols);
     if (!c) { missing.push(name); return null; }
@@ -3150,7 +3411,7 @@ async function loadFromTableau(seq) {
   });
   enc.values.forEach(n => { const c = claim(n); if (c) measures.push({ id: n, label: stripAgg(n), col: c.index, axis: "values" }); });
 
-  const data = table.data.map(row => row.map(cellOf));
+  const data = table.data;
   diagLines = [
     "WORKSHEET\n  " + worksheet.name,
     "ENCODINGS (raw)\n" + ((marks && marks.encodings) || []).map(e => "  " + e.id + ": " + JSON.stringify(e.field)).join("\n"),
@@ -3169,7 +3430,15 @@ async function loadFromTableau(seq) {
   applyParams(m);
   diagLines.push("PARAMETER LABELS\n" + ([...m.dims, ...m.measures].filter(f => f.param)
     .map(f => `  ${f.id} <- ${f.param}: ${f.off ? "hidden (none)" : f.label}`).join("\n") || "  –"));
+  if (asking && asking.rows) {   // for the export; the grid keeps showing what it shows
+    if (m.dims.some(d => d.closed >= 0)) return;   // data from before the request
+    applyFieldFormats(m);
+    asking.done(m);
+    return;
+  }
   openLoaded(seq);
+  // A message about a check or export goes away with the next change of filters, not with the data that change itself brings.
+  if (note && !busy) { if (!note.seen) note.seen = Date.now(); else if (Date.now() - note.seen > 3000) note = null; }
   setModel(m);
   syncOpenGroups(false);
 }
@@ -3183,6 +3452,7 @@ async function loadParams() {
     if (watchedParams.has(p.id || p.name)) continue;
     watchedParams.add(p.id || p.name);
     p.addEventListener(tableau.TableauEventType.ParameterChanged, async () => {
+      if (exporting) { lateData = true; return; }
       if (norm(p.name).includes(OPEN_PARAM)) { await loadParams(); return; }   // names nothing; the new data redraws the grid
       markRendering();
       await loadParams();
@@ -3193,7 +3463,9 @@ async function loadParams() {
 }
 
 let loading = null, reloadQueued = false;
+let exporting = false, lateData = false;   // new data waits until the export is written
 function refreshFromTableau() {
+  if (exporting) { lateData = true; return; }
   markRendering();
   if (loading) { reloadQueued = true; return; }
   let failed = false;
@@ -3224,11 +3496,11 @@ function markRendering() {
   delete root.dataset.renderError;
 }
 function markReady() {
-  if (loading || reloadQueued || openWaiting()) return;
+  if (loading || reloadQueued || busy && !asked() || openWaiting()) return;   // a question doesn't keep the grid from being ready
   const seq = renderSeq;
   // Web fonts change row heights and sticky offsets, so ready waits for the final layout.
   (document.fonts ? document.fonts.ready : Promise.resolve()).then(() => requestAnimationFrame(() => {
-    if (seq === renderSeq && !loading && !reloadQueued && !openWaiting()) document.documentElement.dataset.renderState = "ready";
+    if (seq === renderSeq && !loading && !reloadQueued && !(busy && !asked()) && !openWaiting()) document.documentElement.dataset.renderState = "ready";
   }));
 }
 function markError(message) {
@@ -3241,7 +3513,7 @@ function failEmpty(title, text) {
   showEmpty(title, text);
 }
 // Export mode hides the layout chrome; re-render so sticky header offsets match the new layout.
-new MutationObserver(() => { if (model) render(); })
+new MutationObserver(() => { if (model && !exporting) render(); })
   .observe(document.documentElement, { attributes: true, attributeFilter: ["data-export-mode"] });
 
 /* ============================================================
