@@ -276,8 +276,16 @@ Status: `[ ]` open, `[x]` done. Answers to clarification questions are recorded 
 
 26. [ ] **Load on open** (`LOAD_ON_OPEN.md` has the workbook side). `buildGrid` collects the open groups as `wantOpen`; `syncOpenGroups` writes them to `<prefix> Open Groups (P)` with `changeValueAsync`; the Grid Level calcs return `(not loaded)` below closed groups, so Tableau sends one row per closed group and the new data arrives through `SummaryDataChanged`.
    - After a viewer's click the parameter gets exactly the open groups. After new data it only gets missing ones added, so two copies of the sheet can't undo each other.
-   - Tested in a browser with a mock worksheet, and the calcs against the published data source. Works in Tableau Desktop (user-tested on Kp.04). Not yet confirmed on Tableau Cloud.
+   - Tested in a browser with a mock worksheet, and the calcs against the published data source. Works in Tableau Desktop and on Tableau Cloud with only viewer rights (user-tested on a copy of Kp.04).
+   - Simpler setup, used in that copy: no "(Full)" calcs. Wrap each existing Grid Level 2..n formula as `IF <group is open> THEN <existing formula> ELSE "(not loaded)" END` and build the path from the Grid Level fields themselves. LOAD_ON_OPEN.md still describes the "(Full)" version.
    - Also: an empty result (`reader.totalRowCount === 0`) shows "No data to display based on your current filter selection" (`getAllPagesAsync` fails on zero rows). The default font for new sheets is Tableau Regular, 13px.
+
+27. [x] **Faster loading, no workbook changes.** 88,795 rows took 9 s to read (pages of 10,000, one after another) and then drew 1.8 million cells.
+   - `readPages` asks for `PAGES_AT_ONCE` (4) pages at the same time and stops as soon as newer data is announced (`reloadQueued`).
+   - Grids over `DRAW_ALL_UP_TO` (400) rows draw only the rows on screen (`drawRows`, `view`), with empty rows as spacers and a hidden `sizer` row that keeps column widths. `data-export-mode` still draws every row. Row positions in the page are relative: add `view.from`.
+   - Compared row by row with the previous version in a browser with a mock worksheet. Works in Tableau Desktop (user-tested on Kp.03 without, and Kp.04 with load on open).
+   - Without load on open, distinct counts with an LOD helper stay blank on closed groups, as before: only the total the helper is made for can be shown. With load on open, Tableau sends the count for each closed group.
+   - Cloud viewers may not edit the Marks card (`spliceMarksCardFieldsAsync` fails with 403 PermissionDenied), so the grid can't add or remove Grid Level fields itself.
 
 ### 8.0.1 To explore later: on-demand fields (no query until used)
 

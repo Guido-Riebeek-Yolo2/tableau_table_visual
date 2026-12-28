@@ -158,7 +158,7 @@
   #pillsAvail .ph { white-space: normal; padding: 2px; }
 
   /* ---------- grid (colours, fonts and spacing come from the Format panel via --g-*) ---------- */
-  #gridWrap { flex: 1; min-width: 0; overflow: auto; position: relative; background: var(--g-bg, var(--bg)); }
+  #gridWrap { flex: 1; min-width: 0; overflow: auto; overflow-anchor: none; position: relative; background: var(--g-bg, var(--bg)); }
   #grid {
     border-collapse: separate; border-spacing: 0; font-variant-numeric: tabular-nums;
     font-family: var(--g-font, var(--font)); font-size: var(--g-size, 12px); color: var(--g-ink, var(--ink));
@@ -203,6 +203,9 @@
     background: var(--g-grand-bg, #e2edf2); color: var(--g-grand-ink, var(--ink)); font-weight: var(--g-grand-w, 600);
     font-style: var(--g-grand-i, normal); text-decoration: var(--g-grand-u, none);
   }
+  /* Long grids: a hidden row that holds each column's widest text, and empty rows in place of the rows not drawn. */
+  #grid .sizer > * { height: 0; padding-top: 0; padding-bottom: 0; border-top: 0; border-bottom: 0; line-height: 0; visibility: hidden; box-sizing: border-box; }
+  #grid .sizer div { height: 0; overflow: hidden; }
   #grid tbody tr > td.sel { background: #cfe3f3; box-shadow: inset 0 0 0 1px #2e7bb8; }
 
   .sort {
@@ -512,6 +515,10 @@ const OPEN_PARAM  = "open groups";
 const NOT_LOADED  = "(not loaded)";
 const TOKEN_END = "\u00a6", TOKEN_STEP = "\u00bb";   // \u00a62026-01-01\u00bbOperator A\u00a6*2\u00a6: one opened path, and all of level 2
 const OPEN_WAIT_S = 60;   // after this long without new data, a group that should have opened counts as failed
+const PAGES_AT_ONCE = 4;   // pages of 10,000 rows requested from Tableau at the same time
+const MAX_PAGES = 400;
+const DRAW_ALL_UP_TO = 400;   // longer grids draw only the rows on screen
+const SPARE_ROWS = 30;        // extra rows drawn above and below the screen
 
 // Grid formatting. The author changes these in the Format panel; they're saved with the workbook.
 const DEFAULT_FORMAT = {
@@ -565,7 +572,7 @@ let model = null;      // the sheet's data, independent of layout
 let layout = null;     // { rows, cols, pages, measures, hidden, removed, grouped, expand, open, totals: { sub, grandRows, grandCols, atEnd, positions, measures }, sort }
 let curPage = null;    // key of the page shown when fields are on Pages; session only
 // layout.open: row groups open with Expand rows on. Levels below `depth` start open; `flip` holds "level:path" exceptions.
-let picked = new Map(), anchor = null;   // selected value cells: "row,col" -> td; anchor = [row, col] for Shift+click
+let picked = new Map(), anchor = null;   // selected value cells: "row,col" -> true; anchor = [row, col] for Shift+click
 let worksheet = null;
 let diagLines = [];
 let loadWarning = "";
@@ -1328,16 +1335,21 @@ function renderGrid() {
   // ---- body: grouped rows merge repeated labels; ungrouped rows repeat them
   const grouped = layout.grouped;
   const rRuns = rowLv.map((_, i) => runLens(rFD, i));
-  let b = "<tbody>";
-  for (let r = 0; r < rowItems.length; r++) {
+  const isGb = r => grouped && r > 0 && rFD[r] < nRH - 1;
+  const rowsHtml = (from, to) => {
+  let b = "";
+  for (let r = from; r < to; r++) {
     const it = rowItems[r];
-    const cls = [r % 2 ? "odd" : "", grouped && r > 0 && rFD[r] < nRH - 1 ? "gb" : "",
+    const cls = [r % 2 ? "odd" : "", isGb(r) ? "gb" : "",
       it.tot != null ? "tot" : "", it.tot === -1 ? "grand" : ""].filter(Boolean).join(" ");
     b += `<tr class="${cls}">`;
     if (!rowLv.length) b += `<th class="rh last" style="left:0"></th>`;
     for (let i = 0; i < rowLv.length; i++) {
-      const n = grouped ? rRuns[i][r] : 1;
+      let n = grouped ? rRuns[i][r] : 1;
+      // The first row drawn repeats the labels of groups that started above it.
+      if (!n && r === from) { let s = r; while (!rRuns[i][s]) s--; n = rRuns[i][s] - (r - s); }
       if (!n) continue;
+      n = Math.min(n, to - r);
       const txt = esc(text(rowLv, it, i));
       const key = g.fold.can(i) && it.t[i] >= 0 ? g.fold.key(i, it.t) : null, wait = !failed && key != null && g.fold.waiting.has(key);
       const tog = key == null ? "" : foldBtn(`data-fold="${esc(key)}"${wait ? ` data-wait aria-busy="true"` : ""}`, it.fold !== i,
@@ -1352,13 +1364,96 @@ function renderGrid() {
     }
     b += "</tr>";
   }
-  b += "</tbody>";
+  return b;
+  };
 
-  const grid = $("grid");
-  grid.innerHTML = h + b;
+  const all = rowItems.length <= DRAW_ALL_UP_TO || "exportMode" in document.documentElement.dataset;
+  view = { all, count: rowItems.length, from: 0, to: rowItems.length, html: rowsHtml, notice: () => showNotice(g, failed) };
+  const grid = $("grid"), wrap = $("gridWrap");
   picked = new Map(); anchor = null; updateCopyButton();
-  measureSticky();
+  if (all) {
+    grid.innerHTML = h + `<tbody class="rows">${rowsHtml(0, rowItems.length)}</tbody>`;
+    measureSticky();
+  } else {
+    view.gb = new Int32Array(rowItems.length + 1);   // rows before r that start a group: those are a border taller
+    for (let r = 0; r < rowItems.length; r++) view.gb[r + 1] = view.gb[r] + (isGb(r) ? 1 : 0);
+    // Totals can be blank further down than what is drawn; the notice about that shouldn't wait for scrolling.
+    rowItems.filter(it => it.tot != null || it.fold != null).slice(0, 200).forEach(it => colItems.forEach(c => g.cell(it, c)));
+    const top = wrap.scrollTop, left = wrap.scrollLeft;
+    grid.innerHTML = h + `<tbody>${sizerRow(g)}<tr class="gap"></tr></tbody><tbody class="rows"></tbody><tbody><tr class="gap"></tr></tbody>`;
+    drawRows(true, top);
+    wrap.scrollTop = top; wrap.scrollLeft = left;
+  }
+  showNotice(g, failed);
+  if (!$("totalsMenu").hidden) renderTotalsMenu();
+  if (!$("sortMenu").hidden) renderSortMenu();
+  diag();
+}
 
+/* ---------- long grids: only the rows on screen are in the page ---------- */
+let view = null, rowH = [24, 25];   // height of a normal row, and of a row that starts a group
+const rowTop = r => r * rowH[0] + view.gb[r] * (rowH[1] - rowH[0]);
+function rowAt(y) {
+  let lo = 0, hi = view.count;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (rowTop(mid) <= y) lo = mid; else hi = mid - 1; }
+  return Math.min(lo, view.count - 1);
+}
+function drawRows(force, top = $("gridWrap").scrollTop) {
+  const v = view, grid = $("grid"), wrap = $("gridWrap");
+  if (!v || v.all || !grid.tHead) return;
+  for (let pass = 0; pass < 3; pass++) {
+    top = Math.max(0, Math.min(top, rowTop(v.count) - 1));
+    const first = rowAt(top), last = rowAt(top + wrap.clientHeight) + 1, near = SPARE_ROWS / 3;
+    if (!force && (v.from === 0 || first - near >= v.from) && (v.to === v.count || last + near <= v.to)) return;
+    v.from = Math.max(0, first - SPARE_ROWS); v.to = Math.min(v.count, last + SPARE_ROWS);
+    const body = grid.querySelector("tbody.rows"), gaps = grid.querySelectorAll("tr.gap");
+    const focus = body.contains(document.activeElement) && document.activeElement.dataset.fold, known = blanked.size;
+    body.innerHTML = v.html(v.from, v.to);
+    gaps[0].style.height = rowTop(v.from) + "px";
+    gaps[1].style.height = rowTop(v.count) - rowTop(v.to) + "px";
+    if (focus) { const b = [...body.querySelectorAll("button.fold")].find(b => b.dataset.fold === focus); if (b) b.focus({ preventScroll: true }); }
+    markPicks();
+    if (blanked.size > known) v.notice();
+    // Columns only ever get wider while scrolling, so they don't jump around.
+    const cells = [...grid.querySelector("tr.sizer").children], widths = cells.map(c => c.getBoundingClientRect().width);
+    cells.forEach((c, i) => { if (widths[i] > (parseFloat(c.style.minWidth) || 0) + .5) c.style.minWidth = widths[i] + "px"; });
+    const rows = [...body.rows], height = gb => { const tr = rows.find(tr => tr.classList.contains("gb") === gb); return tr && tr.getBoundingClientRect().height; };
+    // Only one kind of row may be on screen; the other differs by the 1px group border.
+    const start0 = height(true), plain = height(false) || (start0 ? start0 - 1 : rowH[0]), start = start0 || plain + 1;
+    if (Math.abs(plain - rowH[0]) < .01 && Math.abs(start - rowH[1]) < .01) break;
+    rowH = [plain, start]; force = true;
+  }
+  measureHeads();
+}
+// The longest texts per column, so the width fits rows that aren't drawn yet.
+function sizerRow(g) {
+  const cell = (tag, texts, extra = "") => `<${tag}>${[...new Set(texts)].sort((a, b) => b.length - a.length).slice(0, 3).map(t => `<div>${extra}${esc(t)}</div>`).join("")}</${tag}>`;
+  const range = m => {
+    if (!m.range) {
+      let max = 0, min = 0, long = "";
+      for (const r of model.records) { const c = r.m[m.index]; if (typeof c.s === "number") { if (c.s > max) max = c.s; if (c.s < min) min = c.s; } if (c.f.length > long.length) long = c.f; }
+      m.range = { max, min, long };
+    }
+    return m.range;
+  };
+  const rMeas = g.rowLv.indexOf(MEAS), cMeas = g.colLv.indexOf(MEAS), ends = [g.rowItems[0], g.rowItems[g.rowItems.length - 1]];
+  const ofMeasure = g.vis.map((m, i) => { const r = range(m), f = g.fmtOf(i); return m.custom || layout.dec ? [f(r.max), f(r.min)] : [r.long]; });
+  return `<tr class="sizer" aria-hidden="true">` +
+    (g.rowLv.length ? g.rowLv.map((id, i) => cell("th", id === MEAS ? g.vis.map(m => m.label)
+      : [...model.dims[model.dimPos.get(id)].members.map((_, k) => memberLabel(model.dimPos.get(id), k)), "Grand total"], g.fold.can(i) ? foldBtn(`tabindex="-1"`, true, "") : "")).join("") : "<th></th>") +
+    g.colItems.map(c => cell("td", [...(cMeas >= 0 ? ofMeasure[c.t[cMeas]] || [] : rMeas >= 0 ? ofMeasure.flat() : []), ...ends.map(it => g.cell(it, c).f)])).join("") + "</tr>";
+}
+let drawQueued = false;
+function queueDraw() {
+  if (drawQueued || !view || view.all) return;
+  drawQueued = true;
+  requestAnimationFrame(() => { drawQueued = false; drawRows(); });
+}
+$("gridWrap").addEventListener("scroll", queueDraw, { passive: true });
+new ResizeObserver(queueDraw).observe($("gridWrap"));
+
+function showNotice(g, failed) {
+  const vis = g.vis;
   const blank = vis.filter(m => blanked.has(m.id)).map(m => m.label);
   const msg = [
     !model.measures.length ? ""
@@ -1374,9 +1469,6 @@ function renderGrid() {
       ? `${model.ambiguous.join(", ")} match${model.ambiguous.length > 1 ? "" : "es"} several parameters. Choose the right one under Format › Parameter names.` : ""
   ].filter(Boolean).join(" ");
   setNotice(loadWarning || msg, !!(loadWarning || failed));
-  if (!$("totalsMenu").hidden) renderTotalsMenu();
-  if (!$("sortMenu").hidden) renderSortMenu();
-  diag();
 }
 
 const SORT_ICON = {
@@ -1410,6 +1502,12 @@ $("pageNext").onclick = () => lastGrid && goPage(lastGrid.pageIdx + 1);
 
 // Sticky header rows and row-header columns need pixel offsets.
 function measureSticky() {
+  measureHeads();
+  if (!view || view.all) return;
+  $("grid").querySelectorAll("tr.sizer > *").forEach(c => { c.style.minWidth = ""; });
+  drawRows(true);   // fonts and spacing change the row height
+}
+function measureHeads() {
   const grid = $("grid");
   if (!grid.tHead) return;
   let t = 0;
@@ -1848,7 +1946,7 @@ $("sortMenu").addEventListener("click", e => {
 const tip = $("tip");
 function cellTip(td) {
   const g = lastGrid, tr = td.parentElement;
-  const it = g && g.rowItems[tr.sectionRowIndex];
+  const it = g && g.rowItems[view.from + tr.sectionRowIndex];
   const ct = it && g.colItems[[...tr.children].filter(el => el.tagName === "TD").indexOf(td)];
   if (!ct) return "";
   const line = (k, v) => `<div><span class="k">${esc(k)}:</span> <span class="v">${esc(v)}</span></div>`;
@@ -1886,14 +1984,19 @@ $("grid").addEventListener("mouseleave", hideTip);
 $("gridWrap").addEventListener("scroll", hideTip, { passive: true });
 
 /* ---------- cell selection and copy: click, Ctrl/Cmd+click to add, Shift+click for a range ---------- */
-const cellPos = td => [td.parentElement.sectionRowIndex, [...td.parentElement.children].filter(el => el.tagName === "TD").indexOf(td)];
-const tdAt = (r, c) => { const tr = $("grid").tBodies[0] && $("grid").tBodies[0].rows[r]; return tr ? tr.querySelectorAll("td")[c] : null; };
-function pick(td, on) {
-  const k = cellPos(td).join(",");
-  if (on) picked.set(k, td); else picked.delete(k);
-  td.classList.toggle("sel", on);
+const cellPos = td => [view.from + td.parentElement.sectionRowIndex, [...td.parentElement.children].filter(el => el.tagName === "TD").indexOf(td)];
+// The cell at a grid position; null while that row isn't drawn.
+const tdAt = (r, c) => { const b = $("grid").querySelector("tbody.rows"), tr = b && r >= view.from && b.rows[r - view.from]; return tr ? tr.querySelectorAll("td")[c] : null; };
+function pick(r, c, on) {
+  if (on) picked.set(r + "," + c, true); else picked.delete(r + "," + c);
+  const td = tdAt(r, c);
+  if (td) td.classList.toggle("sel", on);
 }
-function unpickAll() { picked.forEach(td => td.classList.remove("sel")); picked.clear(); }
+function markPicks() {
+  if (picked.size) [...$("grid").querySelector("tbody.rows").rows].forEach((tr, i) =>
+    tr.querySelectorAll("td").forEach((td, c) => { if (picked.has(view.from + i + "," + c)) td.classList.add("sel"); }));
+}
+function unpickAll() { $("grid").querySelectorAll("td.sel").forEach(td => td.classList.remove("sel")); picked.clear(); }
 function clearPicks() { unpickAll(); anchor = null; updateCopyButton(); }
 function updateCopyButton() {
   $("btnCopy").hidden = !picked.size;
@@ -1908,14 +2011,15 @@ $("grid").addEventListener("click", e => {
   if (e.shiftKey && anchor) {
     if (!add) unpickAll();
     for (let i = Math.min(anchor[0], r); i <= Math.max(anchor[0], r); i++)
-      for (let j = Math.min(anchor[1], c); j <= Math.max(anchor[1], c); j++) { const el = tdAt(i, j); if (el) pick(el, true); }
+      for (let j = Math.min(anchor[1], c); j <= Math.max(anchor[1], c); j++) picked.set(i + "," + j, true);
+    markPicks();
   } else if (add) {
-    pick(td, !picked.has(key));
+    pick(r, c, !picked.has(key));
     anchor = [r, c];
   } else {
     const only = picked.size === 1 && picked.has(key);
     unpickAll();
-    if (!only) pick(td, true);
+    if (!only) pick(r, c, true);
     anchor = [r, c];
   }
   updateCopyButton();
@@ -2987,6 +3091,26 @@ function cellOf(c) {
   return typeof nv !== "number" && raw !== f ? { f, s, raw } : { f, s };
 }
 
+// The library's getAllPagesAsync asks for one page at a time and waits for each. Asking for several at once saves
+// that waiting. Returns null as soon as newer data is announced, so an outdated read isn't finished first.
+async function readPages(reader) {
+  const count = Math.min(reader.pageCount, MAX_PAGES), pages = new Array(count);
+  let next = 0, failed = false;
+  const worker = async () => {
+    while (next < count && !failed && !reloadQueued) {
+      const i = next++;
+      try { pages[i] = await reader.getPageAsync(i); }
+      catch (e) { failed = true; throw e; }
+    }
+  };
+  // Every request has to finish before the reader is released, also when one of them fails.
+  const done = await Promise.allSettled(Array.from({ length: Math.min(PAGES_AT_ONCE, count) }, worker));
+  if (reloadQueued) return null;
+  const error = done.find(r => r.status === "rejected");
+  if (error) throw error.reason;
+  return { columns: pages[0].columns, data: pages.flatMap(p => p.data), isTotalRowCountLimited: count < reader.pageCount };
+}
+
 async function loadFromTableau(seq) {
   const [spec] = await Promise.all([worksheet.getVisualSpecificationAsync(), loadParams()]);
   const marks = spec.marksSpecifications[spec.activeMarksSpecificationIndex] || spec.marksSpecifications[0];
@@ -2998,10 +3122,11 @@ async function loadFromTableau(seq) {
 
   const reader = await worksheet.getSummaryDataReaderAsync(undefined, { ignoreSelection: true, applyWorksheetFormatting: true });
   let table;
-  // Reading pages fails when there are no rows, so an empty result is recognised by its count.
+  // Asking for a page fails when there are no rows, so an empty result is recognised by its count.
   const empty = reader.totalRowCount === 0;
-  try { table = empty ? { columns: [], data: [] } : await reader.getAllPagesAsync(); }
+  try { table = empty ? { columns: [], data: [] } : await readPages(reader); }
   finally { await reader.releaseAsync(); }
+  if (!table) return;   // refreshFromTableau starts over with the newer data
 
   noRows = empty && Object.values(enc).some(list => list.length);
   if (noRows) { loadWarning = ""; openLoaded(seq); render(); return; }
@@ -3025,8 +3150,7 @@ async function loadFromTableau(seq) {
   });
   enc.values.forEach(n => { const c = claim(n); if (c) measures.push({ id: n, label: stripAgg(n), col: c.index, axis: "values" }); });
 
-  // getAllPagesAsync stops at 400 pages and pads the rest with empty slots.
-  const data = table.data.filter(Boolean).map(row => row.map(cellOf));
+  const data = table.data.map(row => row.map(cellOf));
   diagLines = [
     "WORKSHEET\n  " + worksheet.name,
     "ENCODINGS (raw)\n" + ((marks && marks.encodings) || []).map(e => "  " + e.id + ": " + JSON.stringify(e.field)).join("\n"),
@@ -3068,9 +3192,8 @@ async function loadParams() {
   }
 }
 
-let loading = null, reloadQueued = false, testing = false;
+let loading = null, reloadQueued = false;
 function refreshFromTableau() {
-  if (testing) return;
   markRendering();
   if (loading) { reloadQueued = true; return; }
   let failed = false;
@@ -3087,24 +3210,6 @@ function refreshFromTableau() {
       else if (!failed) markReady();
     });
 }
-
-// Hidden test (level-test.js), started with Ctrl+Alt+L. Never while editing: it takes fields off the sheet until the page reloads.
-let testAsked = 0;
-document.addEventListener("keydown", async e => {
-  if (!(e.ctrlKey && e.altKey && e.code === "KeyL") || testing || !tableauReady || tableau.extensions.environment.mode !== "viewing") return;
-  e.preventDefault();
-  if (Date.now() > testAsked + 15000) {
-    testAsked = Date.now();
-    setNotice("Level test: press Ctrl+Alt+L again to run it. The results replace the grid until you reload the dashboard. Nobody else is affected.");
-    return;
-  }
-  testing = true; reloadQueued = false;
-  await loading;
-  const js = document.createElement("script");
-  js.src = "level-test.js";
-  js.onload = () => levelTest(worksheet);
-  document.head.append(js);
-});
 
 /* ============================================================
    RENDER STATE
