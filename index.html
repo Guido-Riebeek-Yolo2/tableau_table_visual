@@ -221,6 +221,9 @@
   }
   .fold:hover { color: var(--ink); border-color: var(--ink-2); }
   .fold:focus-visible { outline: 2px solid var(--drop); }
+  .fold[data-wait] { border-radius: 50%; border-color: var(--drop) transparent var(--drop) var(--drop); animation: fold-wait .8s linear infinite; }
+  .fold[data-wait] svg { visibility: hidden; }
+  @keyframes fold-wait { to { transform: rotate(360deg); } }
 
   /* ---------- sort menu ---------- */
   #sortMenu { min-width: 380px; max-width: calc(100vw - 8px); }
@@ -501,9 +504,18 @@ const MAX_DEC = 6;   // the toolbar can add or remove up to this many decimals
 const PARAM_FIELDS = /grid level|metric selector/i;
 const PARAM_NONE   = ["none", "(none)", "- none -", "-", "", "n/a"];
 
+// Load on open: with a text parameter "<prefix>Open Groups (P)" next to fields "<prefix>Grid Level 1..n", the grid
+// writes the groups that are open into it, and the Grid Level calcs return NOT_LOADED below groups that aren't.
+// Tableau then sends one row per closed group. The calcs are in LOAD_ON_OPEN.md; the texts here must match them.
+const LEVEL_FIELD = /^(.*?)grid level (\d+)$/i;
+const OPEN_PARAM  = "open groups";
+const NOT_LOADED  = "(not loaded)";
+const TOKEN_END = "\u00a6", TOKEN_STEP = "\u00bb";   // \u00a62026-01-01\u00bbOperator A\u00a6*2\u00a6: one opened path, and all of level 2
+const OPEN_WAIT_S = 60;   // after this long without new data, a group that should have opened counts as failed
+
 // Grid formatting. The author changes these in the Format panel; they're saved with the workbook.
 const DEFAULT_FORMAT = {
-  fontFamily: "", fontSize: 12, textColor: "#33393f",
+  fontFamily: "Tableau Regular", fontSize: 13, textColor: "#33393f",
   fieldColor: "#33393f", fieldBold: false, fieldItalic: false, fieldUnderline: false,
   headerBg: "#fafbfb", headerColor: "#33393f", headerBold: true, headerItalic: false, headerUnderline: false, headerAlign: "center",
   rowHeaderBg: "#ffffff", rowHeaderColor: "#33393f", rowHeaderBold: false, rowHeaderItalic: false, rowHeaderUnderline: false, rowHeaderAlign: "left",
@@ -557,6 +569,7 @@ let picked = new Map(), anchor = null;   // selected value cells: "row,col" -> t
 let worksheet = null;
 let diagLines = [];
 let loadWarning = "";
+let noRows = false;    // the sheet's filters returned nothing; model and layout keep the last data for when rows return
 let params = [];       // the sheet's parameters, from worksheet.getParametersAsync()
 let format = { ...DEFAULT_FORMAT };
 
@@ -677,9 +690,12 @@ function buildModel({ dims, measures, data }) {
   const ds = dims.map(d => ({ ...d, baseLabel: d.label, members: [], index: new Map() }));
   ds.forEach(d => {
     const seen = new Map();
-    for (const row of data) { const c = row[d.col]; if (!seen.has(c.f)) seen.set(c.f, c.s); }
+    const raws = new Map();
+    for (const row of data) { const c = row[d.col]; if (!seen.has(c.f)) { seen.set(c.f, c.s); raws.set(c.f, c.raw ?? c.f); } }
     const entries = [...seen.entries()].sort((a, b) => cmpKey(a[1], b[1]));
     d.members = entries.map(e => e[0]);
+    d.raws = d.members.map(m => raws.get(m));
+    d.closed = d.members.indexOf(NOT_LOADED);   // member that stands for "parent group is closed"; -1 = none
     d.members.forEach((m, k) => d.index.set(m, k));
     // True dates (not date parts like YEAR) can be reformatted; s holds the UTC time in ms.
     d.isDate = data.some(row => row[d.col].dt);
@@ -825,7 +841,7 @@ function reconcile(old, prev) {
 }
 
 const activePages = () => layout.pages.filter(id => !isOff(id));
-const memberLabel = (pos, m) => { const d = model.dims[pos]; return d.labels ? d.labels[m] : d.members[m]; };
+const memberLabel = (pos, m) => { const d = model.dims[pos]; return m === d.closed ? "Loading\u2026" : d.labels ? d.labels[m] : d.members[m]; };
 // One page per combination of the Pages fields that exists in the data, in member order.
 function pageList() {
   const pos = activePages().map(id => model.dimPos.get(id));
@@ -843,10 +859,12 @@ function pageList() {
     });
 }
 
-const visibleMeasures = () => layout.measures.filter(id => !layout.hidden.includes(id) && !isOff(id)).map(id => model.measById.get(id));
+const visibleMeasures = (l = layout) => l.measures.filter(id => !l.hidden.includes(id) && !isOff(id)).map(id => model.measById.get(id));
 const activeLevels = (list, vis) => list.filter(id => id === MEAS ? vis.length > 0 : !isOff(id));
 // Groups that can fold (Expand rows, Export all rows) need grouped rows and two or more row fields.
 const canOutline = (rowLv = activeLevels(layout.rows, visibleMeasures())) => layout.grouped && rowLv.filter(id => id !== MEAS).length > 1;
+// Export all rows needs every row in memory, which load on open avoids.
+const canExportAll = rowLv => canOutline(rowLv) && !lazyLevels();
 const levelName = id => id === MEAS ? "Measure Names" : model.dims[model.dimPos.get(id)].label;
 const totalAtEnd = key => (layout.totals.positions || {})[key] === "end" ||
   (!(key in (layout.totals.positions || {})) && layout.totals.atEnd);
@@ -911,6 +929,7 @@ function comparisonAt(fixed, mIdx) {
   const at = members.indexOf(current[1]), adjacent = at + cfg.offset;
   if (at < 0 || adjacent < 0 || adjacent >= members.length) return EMPTY;
   const target = fixed.map(([pos, member]) => [pos, pos === cfg.pos ? members[adjacent] : member]);
+  if (inClosedGroup(target)) { blanked.add(meas.id); return EMPTY; }
   const source = cellAt(fixed, cfg.idx), comparison = cellAt(target, cfg.idx);
   const difference = (numOrNull(source) ?? 0) - (numOrNull(comparison) ?? 0);
   const denominator = Math.abs(numOrNull(comparison) ?? 0);
@@ -919,8 +938,24 @@ function comparisonAt(fixed, mIdx) {
   comparisonCells.set(key, cell);
   return cell;
 }
+// True when a value has no data because its group is closed, not because it doesn't exist.
+function inClosedGroup(fixed) {
+  const at = fixed.map(([pos], i) => model.dims[pos].closed >= 0 ? i : -1).filter(i => i >= 0);
+  if (!at.length || viewOf(fixed).has(fixed.map(f => f[1]).join(","))) return false;
+  const level = i => Number(LEVEL_FIELD.exec(model.dims[fixed[i][0]].id)?.[2]) || 0;
+  at.sort((a, b) => level(b) - level(a));   // deepest level first
+  const probe = fixed.map(f => f[1]);
+  return at.some(i => { probe[i] = model.dims[fixed[i][0]].closed; return viewOf(fixed).has(probe.join(",")); });
+}
 function cellAt(fixed, mIdx) {
   if (isComparison(model.measures[mIdx].rule)) return comparisonAt(fixed, mIdx);
+  const e = viewOf(fixed).get(fixed.map(f => f[1]).join(","));
+  if (!e) return EMPTY;
+  if (e.recs && !e.cells[mIdx]) e.cells[mIdx] = combine(e.recs, mIdx, fixed);
+  return e.cells[mIdx];
+}
+// The records grouped by the dims in `fixed`: member key -> cells.
+function viewOf(fixed) {
   const mask = fixed.map(f => f[0]).join(",");
   let v = views.get(mask);
   if (!v) {
@@ -935,10 +970,7 @@ function cellAt(fixed, mIdx) {
     for (const [key, g] of groups) v.set(key, g.length === 1 ? { cells: g[0].m } : { recs: g, cells: [] });
     views.set(mask, v);
   }
-  const e = v.get(fixed.map(f => f[1]).join(","));
-  if (!e) return EMPTY;
-  if (e.recs && !e.cells[mIdx]) e.cells[mIdx] = combine(e.recs, mIdx, fixed);
-  return e.cells[mIdx];
+  return v;
 }
 const nums = (g, i) => g.map(r => r.m[i].s).filter(v => typeof v === "number" && isFinite(v));
 // Combines several rows of one measure using its total rule (Format › Total calculations).
@@ -951,6 +983,9 @@ function combine(g, i, fixed) {
   }
   if (m.rule === "countd") {
     // Distinct members of the counted field among rows where the measure is non-zero.
+    // Closed groups don't say which members they hold, so they can't be counted across.
+    const closed = model.dims[m.countdPos].closed;
+    if (closed >= 0 && g.some(r => r.k[m.countdPos] === closed)) { blanked.add(m.id); return EMPTY; }
     const seen = new Set();
     for (const r of g) { const c = r.m[i]; if (typeof c.s === "number" && c.s !== 0) seen.add(r.k[m.countdPos]); }
     return out(seen.size);
@@ -977,7 +1012,7 @@ const numOrNull = c => typeof c.s === "number" && isFinite(c.s) ? c.s : null;
 /* One item per header path on an axis, in display order, totals included.
    t:   member index per level; -1 = all members (a total); the Measure Names level holds a visible-measure index.
    tot: null for data paths, else the level being totalled (-1 = grand total).
-  opt: { sub: Set of levels with subtotals, grand, atEnd(L), includeMeasure(i), hasMeasures, order(L, prefix, members), flatCmp, fold: { can(L), open(L, prefix) }, records }
+  opt: { sub: Set of levels with subtotals, grand, atEnd(L), includeMeasure(i), hasMeasures, order(L, prefix, members), flatCmp, fold: { can(L), open(L, prefix, tuples) }, records }
    A closed group is one row per measure at that level (fold: L), like a subtotal without the Total label. */
 function axisItems(levels, vis, opt) {
   const tuples = axisTuples(levels, vis, opt.records);
@@ -1008,7 +1043,7 @@ function axisItems(levels, vis, opt) {
           out.push(...totalsFor(L, p, false).map(it => ({ ...it, tot: null, fold: L })), ...inner);
           continue;
         }
-        if (opt.fold && opt.fold.can(L) && !opt.fold.open(L, p)) {
+        if (opt.fold && opt.fold.can(L) && !opt.fold.open(L, p, groups.get(m))) {
           out.push(...totalsFor(L, p, false).map(it => ({ ...it, tot: null, fold: L })));
           continue;
         }
@@ -1051,8 +1086,7 @@ function buildGrid(pageKey = curPage, keepCache = false, outline = false) {
   const hasMeasures = axis => vis.some((_, mi) => includeMeasure(axis, mi));
   const label = (id, idx) => {
     if (id === MEAS) return vis[idx].label;
-    const d = model.dims[model.dimPos.get(id)];
-    return d.labels ? d.labels[idx] : d.members[idx];
+    return memberLabel(model.dimPos.get(id), idx);
   };
   const fixedOf = (lv, t) => lv.flatMap((id, i) => id !== MEAS && t[i] >= 0 ? [[model.dimPos.get(id), t[i]]] : []);
   const subOf = lv => new Set(lv.map((id, L) => layout.totals.sub.includes(id) ? L : -1).filter(L => L >= 0));
@@ -1130,15 +1164,24 @@ function buildGrid(pageKey = curPage, keepCache = false, outline = false) {
     }
     if (cmps.length) flatCmp = chain(cmps);
   }
-  const foldOn = (layout.expand || outline) && canOutline(rowLv);
+  const lazy = lazyLevels(), byGroup = !!lazy && lazy.byGroup;
+  const foldOn = (layout.expand || outline || byGroup) && canOutline(rowLv);
   const canFold = L => foldOn && rowLv[L] !== MEAS && rowLv.slice(L + 1).some(id => id !== MEAS);
   const foldKey = (L, t) => L + ":" + rowLv.slice(0, L + 1)
     .map((id, i) => id + "=" + (id === MEAS ? vis[t[i]].id : model.dims[model.dimPos.get(id)].members[t[i]])).join("|");
   const anyOpen = [], flip = new Set(layout.open.flip);
-  const isOpen = (L, t) => {
+  const wantOpen = new Set(lazy ? lazy.all : []), waiting = new Set();
+  if (lazy && !byGroup && [...rowLv, ...colLv, ...pageLv].some(id => id !== MEAS && model.dims[model.dimPos.get(id)].closed >= 0)) waiting.add("*");
+  const isOpen = (L, t, tuples) => {
     const o = (L < layout.open.depth) !== flip.has(foldKey(L, t));
-    if (o) anyOpen[L] = true;
-    return o;
+    if (!o) return false;
+    anyOpen[L] = true;
+    if (!byGroup) return true;
+    openTokens(lazy, rowLv, L, t).forEach(k => wantOpen.add(k));
+    const next = rowLv.findIndex((id, i) => i > L && id !== MEAS), closed = model.dims[model.dimPos.get(rowLv[next])].closed;
+    if (closed < 0 || !tuples.every(u => u[next] === closed)) return true;
+    waiting.add(foldKey(L, t));
+    return false;
   };
   const rowSub = subOf(rowLv);
   const rowItems = axisItems(rowLv, vis, {
@@ -1178,9 +1221,9 @@ function buildGrid(pageKey = curPage, keepCache = false, outline = false) {
     },
     fmtOf: mi => fmts[mi] || (vis[mi] && vis[mi].fmt),
     subHidden: !!flatCmp && rowSub.size > 0,
-    fold: { can: canFold, key: foldKey, anyOpen },
+    fold: { can: canFold, key: foldKey, anyOpen, waiting }, lazy, wantOpen,
     outline: outline && foldOn,
-    foldOff: layout.expand && !layout.grouped && rowLv.filter(id => id !== MEAS).length > 1
+    foldOff: (layout.expand || !!lazy) && !layout.grouped && rowLv.filter(id => id !== MEAS).length > 1
   };
 }
 
@@ -1214,17 +1257,17 @@ function renderGrid() {
   renderShelves();
   $("pageBar").hidden = true;
   const app = $("app");
+  if (noRows) return showNoData();
   if (!model || !model.dims.length && !model.measures.length) {
     return showEmpty("Add fields to start",
       "On the Marks card, drag dimensions onto Rows or Columns and measures onto Values.");
   }
-  if (!model.records.length) {
-    return showEmpty("No data to show", "The filters on this sheet return no rows. Change a filter to see values here.");
-  }
+  if (!model.records.length) return showNoData();
   app.classList.remove("is-empty");
 
   const g = buildGrid();
   lastGrid = g;
+  const failed = openFailed(g);
   curPage = g.page ? g.page.key : null;
   renderPageBar(g);
   const { vis, rowLv, colLv, rowItems, colItems, text } = g;
@@ -1296,8 +1339,9 @@ function renderGrid() {
       const n = grouped ? rRuns[i][r] : 1;
       if (!n) continue;
       const txt = esc(text(rowLv, it, i));
-      const tog = g.fold.can(i) && it.t[i] >= 0
-        ? foldBtn(`data-fold="${esc(g.fold.key(i, it.t))}"`, it.fold !== i, `${it.fold === i ? "Expand" : "Collapse"} ${text(rowLv, it, i)}`) : "";
+      const key = g.fold.can(i) && it.t[i] >= 0 ? g.fold.key(i, it.t) : null, wait = !failed && key != null && g.fold.waiting.has(key);
+      const tog = key == null ? "" : foldBtn(`data-fold="${esc(key)}"${wait ? ` data-wait aria-busy="true"` : ""}`, it.fold !== i,
+        wait ? `Loading ${text(rowLv, it, i)}` : `${it.fold === i ? "Expand" : "Collapse"} ${text(rowLv, it, i)}`);
       b += `<th class="rh${i === nRH - 1 ? " last" : ""}${it.t[i] < 0 ? " tl" : ""}"${n > 1 ? ` rowspan="${n}"` : ""} style="left:var(--l${i},0)">${tog}${txt}</th>`;
     }
     for (let c = 0; c < colItems.length; c++) {
@@ -1320,14 +1364,16 @@ function renderGrid() {
     !model.measures.length ? ""
       : !layout.measures.length ? "Drag a measure from the field list onto Values to show numbers."
       : !vis.length ? "All measures are hidden. Click a measure on the Values shelf to show it."
-      : blank.length ? `${blank.join(", ")} can't be added up, so cells and totals that combine several rows of data are blank.`
+      : blank.length ? `${blank.join(", ")} can't be added up, so cells and totals that combine several rows of data are blank.` +
+        (g.lazy ? " Values that need rows of a closed group are blank too." : "")
       : "",
     g.subHidden ? "Subtotals are hidden while rows are sorted without grouping. Turn on Group rows to see them." : "",
+    failed,
     g.foldOff ? "Expand rows works on grouped rows. Turn on Group rows to use it." : "",
     model.ambiguous && model.ambiguous.length
       ? `${model.ambiguous.join(", ")} match${model.ambiguous.length > 1 ? "" : "es"} several parameters. Choose the right one under Format › Parameter names.` : ""
   ].filter(Boolean).join(" ");
-  setNotice(loadWarning || msg, !!loadWarning);
+  setNotice(loadWarning || msg, !!(loadWarning || failed));
   if (!$("totalsMenu").hidden) renderTotalsMenu();
   if (!$("sortMenu").hidden) renderSortMenu();
   diag();
@@ -1348,7 +1394,7 @@ const sortBtn = (attrs, dir, title, n) =>
 
 function renderPageBar(g) {
   $("pageBar").hidden = !g.page;
-  $("btnExport").title = (canOutline(g.rowLv) ? "Download all rows, every group expanded, with Excel's + and − buttons to fold them"
+  $("btnExport").title = (canExportAll(g.rowLv) ? "Download all rows, every group expanded, with Excel's + and − buttons to fold them"
     : "Download the grid as shown as an Excel file") + (g.page ? ". Every page becomes its own worksheet." : "");
   if (!g.page) return;
   $("pageField").textContent = g.pageLv.map(levelName).join(" / ");
@@ -1402,7 +1448,10 @@ function renderShelves() {
     ...availMeas.map(m => `<span class="pill measure" tabindex="0" data-drag="${esc(m.id)}" data-kind="measure" data-id="${esc(m.id)}" title="${esc(m.label)}: drag onto Values">${esc(m.label)}</span>`)
   ].join("") || `<span class="ph">Drag a field here to take it off the grid</span>`;
   $("btnGroup").setAttribute("aria-pressed", String(layout.grouped));
-  $("btnExpand").setAttribute("aria-pressed", String(!!layout.expand));
+  const lazy = model && lazyLevels();
+  $("btnExpand").setAttribute("aria-pressed", String(!!layout.expand || !!(lazy && lazy.byGroup)));
+  $("btnExpand").disabled = !!(lazy && lazy.byGroup);
+  $("btnExpand").title = lazy && lazy.byGroup ? "Always on: this sheet loads a group's rows when you open it" : "Show one row per group, with + to open it";
   $("btnDecMore").disabled = layout.dec >= MAX_DEC;
   $("btnDecLess").disabled = layout.dec <= -MAX_DEC;
   $("decCount").textContent = layout.dec ? (layout.dec > 0 ? "+" : "\u2212") + Math.abs(layout.dec) : "";
@@ -1411,6 +1460,10 @@ function renderShelves() {
   $("btnSort").setAttribute("aria-pressed", String(layout.sort.length > 0));
 }
 
+function showNoData() {
+  setNotice("");
+  showEmpty("No data to display based on your current filter selection", "Change or clear a filter to see values here.");
+}
 function showEmpty(title, text) {
   $("app").classList.add("is-empty");
   $("empty").innerHTML = `<p><strong>${esc(title)}</strong>${esc(text)}</p>`;
@@ -1513,6 +1566,7 @@ $("btnResetLayout").onclick = () => {
   applyUi(def ? def.ui : {});
   layout = baseLayout();
   render();
+  syncOpenGroups(true);
   updateResetButton();
 };
 
@@ -1521,8 +1575,10 @@ $("btnResetLayout").onclick = () => {
    ============================================================ */
 function commit(next, movedId) {
   if (JSON.stringify(next) === JSON.stringify(layout)) return;
+  if (!confirmBigLoad(next)) return;
   layout = next;
   render();
+  syncOpenGroups(true);
   rememberLayout();
   if (movedId) flash(movedId);
 }
@@ -1594,6 +1650,108 @@ function toggleFold(key) {
   commit({ ...structuredClone(layout), open: { depth: layout.open.depth, flip: f.includes(key) ? f.filter(k => k !== key) : [...f, key] } });
 }
 
+/* ============================================================
+   LOAD ON OPEN
+   Nothing here depends on a click: buildGrid collects the groups that should be open (wantOpen), and
+   syncOpenGroups writes them to the parameter. Tableau re-queries and SummaryDataChanged brings the rows.
+   ============================================================ */
+// The sheet's Grid Level fields in level order with their Open Groups parameter, or null when the sheet has none.
+// byGroup: rows start with the levels in order, so data can load group by group. Any other arrangement
+// (a level on Columns or Pages, levels out of order, Group rows off) needs whole levels: `all` lists them.
+function lazyLevels(l = layout) {
+  if (!model || !l) return null;
+  const byNum = new Map();
+  let prefix = null;
+  for (const d of model.dims) {
+    const m = LEVEL_FIELD.exec(d.id.trim());
+    if (!m || prefix != null && norm(m[1]) !== prefix) continue;
+    prefix = norm(m[1]); byNum.set(+m[2], d.id);
+  }
+  const param = prefix == null ? null : params.find(p => norm(p.name).replace(/\s*\(p\)$/, "") === norm(prefix + " " + OPEN_PARAM));
+  if (!param) return null;
+  const chain = [];
+  for (let n = 1; byNum.has(n); n++) chain.push(byNum.get(n));
+  if (chain.length < 2) return null;
+  const num = id => chain.indexOf(id) + 1;   // 0 = not a level
+  const active = chain.filter(id => !isOff(id));
+  const rows = l.rows.filter(id => !isOff(id) && num(id)), other = [...l.cols, ...l.pages].filter(id => !isOff(id) && num(id));
+  const byGroup = l.grouped && !other.length && rows.length > 0 && rows.every((id, i) => id === active[i]);
+  let deepest = 0;
+  if (byGroup) {
+    const lv = activeLevels(l.rows, visibleMeasures(l));
+    for (let L = 0; L < Math.min(l.open.depth, lv.length); L++) {
+      const next = lv.slice(L + 1).find(id => id !== MEAS);
+      if (lv[L] !== MEAS && next) deepest = Math.max(deepest, num(next));
+    }
+  } else deepest = Math.max(0, ...[...rows, ...other].map(num));
+  const all = [];
+  for (let n = 2; n <= deepest; n++) all.push("*" + n);
+  return { param, chain, num, byGroup, all, deepest };
+}
+// What the parameter must hold for the group at row level L with path t to have its rows: one path per level
+// that has to load. Levels set to None sit in the path as empty text, as in the calcs.
+function openTokens(lazy, rowLv, L, t) {
+  const next = rowLv.slice(L + 1).find(id => id !== MEAS), n = lazy.num(next);
+  if (n < 2) return [];
+  const path = lazy.chain.slice(0, n - 1).map(id => {
+    const i = rowLv.indexOf(id);
+    return i >= 0 && i <= L ? model.dims[model.dimPos.get(id)].raws[t[i]] : "";
+  });
+  // The path of length k loads level k + 1; "*n" already covers the levels up to `deepest`.
+  return path.map((_, i) => path.slice(0, i + 1).join(TOKEN_STEP)).filter((_, i) => i + 2 > lazy.deepest);
+}
+const tokensOf = v => new Set(String(v ?? "").split(TOKEN_END).filter(x => x !== ""));
+const tokenText = set => set.size ? TOKEN_END + [...set].join(TOKEN_END) + TOKEN_END : "";
+const covers = (have, want) => [...want].every(t => have.has(t));
+
+let openPushing = false, openAgain = false, openPushSeq = 0, openSince = 0, openError = "", openLast = null, openTimer = null;
+const openValue = lazy => String(lazy.param.currentValue?.value ?? "");
+// exact: the viewer changed the grid, so the parameter gets exactly the open groups. Otherwise (new data) it only gets
+// what is missing, and keeps what another copy of this sheet added, so two copies never undo each other.
+async function syncOpenGroups(exact) {
+  const lazy = lazyLevels();
+  if (!lazy || !lastGrid || !lastGrid.lazy || !tableauReady) return;
+  if (openPushing) { openAgain = openAgain || exact; return; }
+  const have = tokensOf(openValue(lazy)), want = new Set(lastGrid.wantOpen);
+  if (covers(have, want) && (!exact || have.size === want.size)) return;
+  if (!exact && openValue(lazy) !== openLast) have.forEach(t => want.add(t));
+  const text = tokenText(want);
+  if (!exact && openError && text === openLast) return;   // don't repeat a change Tableau just refused
+  openPushing = true; openError = ""; openLast = text; openSince = Date.now(); openPushSeq++;
+  clearTimeout(openTimer);
+  openTimer = setTimeout(() => { openSince = 0; if (model) render(); }, OPEN_WAIT_S * 1000);
+  try {
+    await lazy.param.changeValueAsync(text);
+    await loadParams();
+  } catch (e) {
+    openError = (e && e.message) || String(e); openSince = 0;
+    console.error(e);
+    render();
+  }
+  openPushing = false;
+  if (openAgain) { openAgain = false; syncOpenGroups(true); }
+}
+// Data read after the last change has arrived: groups still without rows aren't loading any more.
+function openLoaded(seq) { if (seq === openPushSeq && !openPushing) openSince = 0; }
+const openWaiting = () => !!openSince && !!lastGrid && !!lastGrid.lazy && (openPushing || lastGrid.fold.waiting.size > 0);
+function openFailed(g) {
+  if (!g.lazy) return "";
+  if (openError) return `Tableau didn't accept the change to ${g.lazy.param.name}: ${openError}`;
+  if (openSince || !g.fold.waiting.size || !covers(tokensOf(openValue(g.lazy)), g.wantOpen)) return "";
+  return `Some groups didn't load. Check that the Grid Level calculations use ${g.lazy.param.name}.`;
+}
+// Loading level 3 or deeper for every group at once can be millions of rows, so that takes a second click.
+let bigLoadAsked = "";
+function confirmBigLoad(next) {
+  const now = lazyLevels(), then = lazyLevels(next);
+  if (!then || then.deepest < 3 || then.deepest <= (now ? now.deepest : 0)) { bigLoadAsked = ""; return true; }
+  const ask = JSON.stringify(next);
+  if (bigLoadAsked === ask) { bigLoadAsked = ""; return true; }
+  bigLoadAsked = ask;
+  setNotice(`This loads every row down to ${levelName(then.chain[then.deepest - 1])}, which can be slow. Do it again to continue.`, true);
+  return false;
+}
+
 /* ---------- sorting: an ordered list of keys ---------- */
 const sameKey = (a, b) => a.type === b.type && (a.type === "dim" ? a.id === b.id : a.sig === b.sig);
 const keyValue = k => (k.type === "dim" ? "d:" : "v:") + (k.type === "dim" ? k.id : k.sig);
@@ -1615,6 +1773,7 @@ $("grid").addEventListener("click", e => {
   const f = e.target.closest("button.fold");
   if (f && layout) {
     if (f.dataset.foldall) foldAll(+f.dataset.foldall, f.getAttribute("aria-expanded") !== "true");
+    else if (lastGrid && lastGrid.fold.waiting.has(f.dataset.fold) && openFailed(lastGrid)) { openError = ""; syncOpenGroups(true); }
     else toggleFold(f.dataset.fold);
     return;
   }
@@ -2500,7 +2659,7 @@ function loadXlsx() {
 
 // all: every group expanded, with Excel outline (+/−) buttons to fold them. Otherwise the grid as shown.
 async function exportExcel(all = false) {
-  if (!model || !layout) return;
+  if (!model || !layout || noRows) return;
   const btns = [$("btnExport"), $("btnExportMore")];
   btns.forEach(b => { b.disabled = true; });
   try {
@@ -2597,12 +2756,13 @@ function gridSheet(XLSX, g, aoa) {
   return ws;
 }
 // The main button exports all rows; where nothing can fold (Group rows off, one row field) that equals the grid as shown.
-$("btnExport").onclick = () => exportExcel(!!model && !!layout && canOutline());
+$("btnExport").onclick = () => exportExcel(!!model && !!layout && canExportAll());
 function renderExportMenu() {
-  const ok = !!model && canOutline();
+  const ok = !!model && canExportAll(), lazy = !!model && !!lazyLevels();
   $("exportMenu").innerHTML =
     `<button class="mi" data-export="all"${ok ? "" : " disabled"}><b>Export all rows</b>` +
     `<span>${ok ? "Default. Every group expanded, with Excel's + and − buttons to fold them"
+      : lazy ? "Not on this sheet: rows load when you open a group. Open the groups you need, then use Export as shown"
       : "Needs Group rows on and two or more fields on Rows"}</span></button>` +
     `<button class="mi" data-export="shown"><b>Export as shown</b><span>Only what is on screen, collapsed groups stay collapsed</span></button>`;
 }
@@ -2821,10 +2981,13 @@ function cellOf(c) {
   const nv = c.nativeValue;
   const f = c.formattedValue != null ? String(c.formattedValue) : String(c.value ?? "");
   const s = typeof nv === "number" ? nv : nv instanceof Date ? nv.getTime() : f;
-  return nv instanceof Date ? { f, s, dt: 1 } : { f, s };
+  if (nv instanceof Date) return { f, s, dt: 1 };
+  // Aliased or null members: keep the value the workbook's calcs see.
+  const raw = nv == null ? "Null" : String(nv);
+  return typeof nv !== "number" && raw !== f ? { f, s, raw } : { f, s };
 }
 
-async function loadFromTableau() {
+async function loadFromTableau(seq) {
   const [spec] = await Promise.all([worksheet.getVisualSpecificationAsync(), loadParams()]);
   const marks = spec.marksSpecifications[spec.activeMarksSpecificationIndex] || spec.marksSpecifications[0];
   const enc = { rows: [], cols: [], fields: [], values: [] };
@@ -2835,8 +2998,13 @@ async function loadFromTableau() {
 
   const reader = await worksheet.getSummaryDataReaderAsync(undefined, { ignoreSelection: true, applyWorksheetFormatting: true });
   let table;
-  try { table = await reader.getAllPagesAsync(); }
+  // Reading pages fails when there are no rows, so an empty result is recognised by its count.
+  const empty = reader.totalRowCount === 0;
+  try { table = empty ? { columns: [], data: [] } : await reader.getAllPagesAsync(); }
   finally { await reader.releaseAsync(); }
+
+  noRows = empty && Object.values(enc).some(list => list.length);
+  if (noRows) { loadWarning = ""; openLoaded(seq); render(); return; }
 
   const cols = table.columns, used = new Set(), missing = [];
   const dims = [], measures = [];
@@ -2877,7 +3045,9 @@ async function loadFromTableau() {
   applyParams(m);
   diagLines.push("PARAMETER LABELS\n" + ([...m.dims, ...m.measures].filter(f => f.param)
     .map(f => `  ${f.id} <- ${f.param}: ${f.off ? "hidden (none)" : f.label}`).join("\n") || "  –"));
+  openLoaded(seq);
   setModel(m);
+  syncOpenGroups(false);
 }
 
 // Parameters drive field labels; a label-only change shouldn't wait for a data reload.
@@ -2889,6 +3059,7 @@ async function loadParams() {
     if (watchedParams.has(p.id || p.name)) continue;
     watchedParams.add(p.id || p.name);
     p.addEventListener(tableau.TableauEventType.ParameterChanged, async () => {
+      if (norm(p.name).includes(OPEN_PARAM)) { await loadParams(); return; }   // names nothing; the new data redraws the grid
       markRendering();
       await loadParams();
       if (model) { applyParams(model); applyFieldFormats(model); render(); }
@@ -2902,7 +3073,8 @@ function refreshFromTableau() {
   markRendering();
   if (loading) { reloadQueued = true; return; }
   let failed = false;
-  loading = loadFromTableau()
+  const seq = openPushSeq;
+  loading = loadFromTableau(seq)
     .catch(err => {
       failed = true;
       markError("Couldn't read the sheet's data: " + err.message);
@@ -2928,11 +3100,11 @@ function markRendering() {
   delete root.dataset.renderError;
 }
 function markReady() {
-  if (loading || reloadQueued) return;
+  if (loading || reloadQueued || openWaiting()) return;
   const seq = renderSeq;
   // Web fonts change row heights and sticky offsets, so ready waits for the final layout.
   (document.fonts ? document.fonts.ready : Promise.resolve()).then(() => requestAnimationFrame(() => {
-    if (seq === renderSeq && !loading && !reloadQueued) document.documentElement.dataset.renderState = "ready";
+    if (seq === renderSeq && !loading && !reloadQueued && !openWaiting()) document.documentElement.dataset.renderState = "ready";
   }));
 }
 function markError(message) {
