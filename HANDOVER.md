@@ -277,7 +277,7 @@ Status: `[ ]` open, `[x]` done. Answers to clarification questions are recorded 
 26. [ ] **Load on open** (`LOAD_ON_OPEN.md` has the workbook side). `buildGrid` collects the open groups as `wantOpen`; `syncOpenGroups` writes them to `<prefix> Open Groups (P)` with `changeValueAsync`; the Grid Level calcs return `(not loaded)` below closed groups, so Tableau sends one row per closed group and the new data arrives through `SummaryDataChanged`.
    - After a viewer's click the parameter gets exactly the open groups. After new data it only gets missing ones added, so two copies of the sheet can't undo each other.
    - Tested in a browser with a mock worksheet, and the calcs against the published data source. Works in Tableau Desktop and on Tableau Cloud with only viewer rights (user-tested on a copy of Kp.04).
-   - Simpler setup, used in that copy: no "(Full)" calcs. Wrap each existing Grid Level 2..n formula as `IF <group is open> THEN <existing formula> ELSE "(not loaded)" END` and build the path from the Grid Level fields themselves. LOAD_ON_OPEN.md still describes the "(Full)" version.
+   - No "(Full)" copies: each existing Grid Level 2..n formula is wrapped, and the path is built from the Grid Level fields themselves. A converted sheet needs the grid of item 28, so merge that before publishing one.
    - Also: an empty result (`reader.totalRowCount === 0`) shows "No data to display based on your current filter selection" (`getAllPagesAsync` fails on zero rows). The default font for new sheets is Tableau Regular, 13px.
 
 27. [x] **Faster loading, no workbook changes.** 88,795 rows took 9 s to read (pages of 10,000, one after another) and then drew 1.8 million cells.
@@ -286,7 +286,7 @@ Status: `[ ]` open, `[x]` done. Answers to clarification questions are recorded 
    - Compared row by row with the previous version in a browser with a mock worksheet. Works in Tableau Desktop (user-tested on Kp.03 without, and Kp.04 with load on open).
    - Without load on open, distinct counts with an LOD helper stay blank on closed groups, as before: only the total the helper is made for can be shown. With load on open, Tableau sends the count for each closed group.
    - Cloud viewers may not edit the Marks card (`spliceMarksCardFieldsAsync` fails with 403 PermissionDenied), so the grid can't add or remove Grid Level fields itself.
-28. [ ] **Row check and full export on load-on-open sheets** (not yet tested in Tableau). `<prefix> Row Count` on the Fields tile counts rows when the parameter holds `#2`, `#3`, … tokens and is 0 otherwise; the grid never shows it.
+28. [x] **Row check and full export on load-on-open sheets** (tested by the user on Kp.04 in Desktop, 2026-12-28). `<prefix> Row Count` on the Fields tile counts rows when the parameter holds `#2`, `#3`, … tokens and is 0 otherwise; the grid never shows it.
     - Export to Excel (all rows), Expand all and layouts that open with whole levels count first. Up to `ASK_FROM` (100,000) rows they go on, up to `MAX_LOAD` (500,000) the message bar asks, above that nothing loads. Without Row Count the sheet behaves as before.
     - The export loads everything into a second model, writes the file and puts the open groups back; the screen doesn't change.
     - Whole levels are now `*3=Supplier` instead of `*3`, so picking another field in a dropdown doesn't load that whole field. **Workbooks with the old `*3` calcs must be updated.** Row Count repeats the Grid Level CASE formulas: add new dropdown values there too.

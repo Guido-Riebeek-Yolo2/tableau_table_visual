@@ -1,48 +1,62 @@
 # Load on open
 
-The grid starts with one row per closed group. Clicking **+** loads that group's rows. It switches on by itself when the sheet's workbook has a parameter named `<prefix> Open Groups (P)` next to fields named `<prefix> Grid Level 1`, `2`, and so on. Without the parameter the grid works as before.
+The grid starts with one row per closed group, and Tableau only sends the rows of groups that are opened. It switches on by itself when the workbook has a text parameter `<prefix> Open Groups (P)` next to fields `<prefix> Grid Level 1`, `2`, and so on. Without it the grid works as before.
 
-## Set up a sheet (example: Kp.04)
+## Convert a sheet (example: Kp.04)
 
-1. Create a parameter **`Kp.04 Open Groups (P)`**: type String, allowable values All, current value empty. Don't show it on the dashboard.
-2. Duplicate `Kp.04 Grid Level 2` to `5` and name the copies **`Kp.04 Grid Level 2 (Full)`** to **`5 (Full)`**. Leave Grid Level 1 alone.
-3. Replace the formulas of the original `Kp.04 Grid Level 2` to `5` with the ones below. They stay on the Rows tile.
+The dashboard and its dropdowns stay as they are.
 
-Level 2:
+**Before you start:** the Grid Level parameters and calculations must use text values (`'Operator'`), and None must return empty text (`''`).
+
+1. Create a parameter **`Kp.04 Open Groups (P)`**: type String, all values allowed, current value empty. Don't show it on the dashboard.
+2. Wrap the calculations `Kp.04 Grid Level 2` to `5` as below. Leave Grid Level 1 alone.
+3. Create the calculation **`Kp.04 Row Count`** and put it on the **Fields** tile. The grid uses it but never shows it.
+
+### Step 2: wrap a level
+
+Grid Level 3 as the example. The existing `CASE … END` goes in unchanged:
 
 ```
-IF CONTAINS([Kp.04 Open Groups (P)], "¦*2¦")
-OR CONTAINS([Kp.04 Open Groups (P)], "¦" + IFNULL([Kp.04 Grid Level 1], "Null") + "¦")
-THEN [Kp.04 Grid Level 2 (Full)]
+IF CONTAINS([Kp.04 Open Groups (P)], "¦*3=" + [Kp.04 Grid Level 3 (P)] + "¦")
+OR CONTAINS([Kp.04 Open Groups (P)], "¦" + IFNULL([Kp.04 Grid Level 1], "Null") + "»" + IFNULL([Kp.04 Grid Level 2], "Null") + "¦")
+THEN
+CASE [Kp.04 Grid Level 3 (P)] … END
 ELSE "(not loaded)" END
 ```
 
-Level 3:
+For another level, change the `3` in both places on the first line and list all levels above it on the second line, joined by `+ "»" +`. Level 2 only lists Grid Level 1.
+
+### Step 3: the row count
+
+Repeat the **unwrapped** `CASE … END` of levels 2 to 5:
 
 ```
-IF CONTAINS([Kp.04 Open Groups (P)], "¦*3¦")
-OR CONTAINS([Kp.04 Open Groups (P)], "¦" + IFNULL([Kp.04 Grid Level 1], "Null") + "»" + IFNULL([Kp.04 Grid Level 2 (Full)], "Null") + "¦")
-THEN [Kp.04 Grid Level 3 (Full)]
-ELSE "(not loaded)" END
+COUNTD(IF CONTAINS([Kp.04 Open Groups (P)], "¦#") THEN
+IFNULL([Kp.04 Grid Level 1], "Null")
++ (IF CONTAINS([Kp.04 Open Groups (P)], "¦#2¦") THEN "»" + IFNULL(CASE [Kp.04 Grid Level 2 (P)] … END, "Null") ELSE "" END)
++ (IF CONTAINS([Kp.04 Open Groups (P)], "¦#3¦") THEN "»" + IFNULL(CASE [Kp.04 Grid Level 3 (P)] … END, "Null") ELSE "" END)
++ (the same for "¦#4¦" and "¦#5¦")
+END)
 ```
 
-Levels 4 and 5: the same pattern. Change the number in `"¦*3¦"`, and add `+ "»" + IFNULL([Kp.04 Grid Level 3 (Full)], "Null")`, then the same for level 4, before the closing `+ "¦"`.
+Copy `¦`, `»`, `#` and `(not loaded)` exactly.
 
-Copy `¦`, `»` and `(not loaded)` exactly. A level set to None must return empty text (`''`), as the current calcs do.
+> A new option in a Grid Level dropdown must be added in two places: the Grid Level calculation and Row Count.
 
-## What changes on such a sheet
+## What changes for viewers
 
 - **Expand rows** is always on.
-- **Export all rows** is off. Open the groups you need and export as shown.
-- Anything that loads level 3 or deeper for every group at once (Expand all, Group rows off, a level moved to Columns) asks for a second click.
-- Differences between periods, and distinct counts across closed groups, stay blank until the groups are open.
+- **Export to Excel** (all rows) and **Expand all** count the rows first. Up to 100,000 they go on, up to 500,000 the grid asks, above that it says to filter first.
+- Differences between periods, and distinct counts that need rows of a closed group, stay blank until the group is open.
+
+Without Row Count, the export only contains what is on screen, and loading level 3 or deeper for every group asks for a second click.
 
 ## Test locally
 
-Run this in the repo folder, then open the test workbook in Tableau Desktop:
+Run this in the repo folder, then open a test copy of the workbook in Tableau Desktop:
 
 ```powershell
 python -m http.server 8765 --bind 127.0.0.1
 ```
 
-The sheet's extension must point to `http://localhost:8765/index.html`.
+The sheet's extension must point to `http://localhost:8765/index.html`. Don't publish that copy.
