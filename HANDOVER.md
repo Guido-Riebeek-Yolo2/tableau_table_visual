@@ -274,6 +274,11 @@ Status: `[ ]` open, `[x]` done. Answers to clarification questions are recorded 
    - Excel opens fully expanded: SheetJS CE can't write the summary row's `collapsed` flag, so mirroring the screen's closed groups as folded Excel groups was left out (Excel may show the wrong +/− on pre-hidden rows).
    - Browser-tested (demo data, Edge headless): collapsed screen → all rows exported, 3 row dims with Measure Names on rows (2 outline levels), subtotals + grand total, Pages (one outlined sheet per page), disabled state with grouping off. Still to confirm inside Tableau and in desktop Excel.
 
+26. [ ] **Load on open** (`LOAD_ON_OPEN.md` has the workbook side). `buildGrid` collects the open groups as `wantOpen`; `syncOpenGroups` writes them to `<prefix> Open Groups (P)` with `changeValueAsync`; the Grid Level calcs return `(not loaded)` below closed groups, so Tableau sends one row per closed group and the new data arrives through `SummaryDataChanged`.
+   - After a viewer's click the parameter gets exactly the open groups. After new data it only gets missing ones added, so two copies of the sheet can't undo each other.
+   - Tested in a browser with a mock worksheet, and the calcs against the published data source. Works in Tableau Desktop (user-tested on Kp.04). Not yet confirmed on Tableau Cloud.
+   - Also: an empty result (`reader.totalRowCount === 0`) shows "No data to display based on your current filter selection" (`getAllPagesAsync` fails on zero rows). The default font for new sheets is Tableau Regular, 13px.
+
 ### 8.0.1 To explore later: on-demand fields (no query until used)
 
 Goal: the field list shows many attributes without Tableau querying them; a field is only queried once a viewer drags it onto the grid.
