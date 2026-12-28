@@ -159,6 +159,8 @@ Click **Export to Excel**. The arrow next to it has both options:
 | **Export all rows** (default) | Every group expanded, with Excel's + and − buttons to fold them. Needs Group rows on and two or more row fields; otherwise the button exports the grid as shown. |
 | **Export as shown** | Only what is on screen. Collapsed groups stay collapsed. |
 
+Above 100,000 rows the grid asks before it exports. The most it can export is 500,000 rows; filter the data first if there are more.
+
 Both keep your layout, sorting, totals and number formats, and export real Excel numbers. Colours and fonts are not exported.
 
 </details>
