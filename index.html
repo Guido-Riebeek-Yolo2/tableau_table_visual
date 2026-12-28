@@ -3068,8 +3068,9 @@ async function loadParams() {
   }
 }
 
-let loading = null, reloadQueued = false;
+let loading = null, reloadQueued = false, testing = false;
 function refreshFromTableau() {
+  if (testing) return;
   markRendering();
   if (loading) { reloadQueued = true; return; }
   let failed = false;
@@ -3086,6 +3087,24 @@ function refreshFromTableau() {
       else if (!failed) markReady();
     });
 }
+
+// Hidden test (level-test.js), started with Ctrl+Alt+L. Never while editing: it takes fields off the sheet until the page reloads.
+let testAsked = 0;
+document.addEventListener("keydown", async e => {
+  if (!(e.ctrlKey && e.altKey && e.code === "KeyL") || testing || !tableauReady || tableau.extensions.environment.mode !== "viewing") return;
+  e.preventDefault();
+  if (Date.now() > testAsked + 15000) {
+    testAsked = Date.now();
+    setNotice("Level test: press Ctrl+Alt+L again to run it. The results replace the grid until you reload the dashboard. Nobody else is affected.");
+    return;
+  }
+  testing = true; reloadQueued = false;
+  await loading;
+  const js = document.createElement("script");
+  js.src = "level-test.js";
+  js.onload = () => levelTest(worksheet);
+  document.head.append(js);
+});
 
 /* ============================================================
    RENDER STATE
